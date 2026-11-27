@@ -30,13 +30,16 @@ export function squeezePng(rgba, width, height) {
   let bestTotal = winner.size;
 
   const rawLen = winner.raw.length;
-  const rowStride = width * winner.form.bpp + 1;
+  const bpp = winner.form.bpp;
+  const rowStride = width * bpp + 1;
 
-  // Deterministic work budget tuned for ~28-32s local (rock-solid safe under 60s 1-CPU container wall!)
-  const iterations = rawLen <= 1000000 ? 15 : rawLen <= 2800000 ? 12 : 11;
-  const maxDepth = rawLen <= 1000000 ? 112 : 80;
-  const fullLenCap = rawLen <= 1000000 ? 96 : 40;
-  const maxBlocks = 28;
+  // Deterministic work budget tuned for ~19-23s local (~29-35s on 1-CPU 60s server container!)
+  // Flat palette images (colourType === 3) are tiny (~1.5s) with 5-10x higher points-per-byte leverage!
+  const isFlatPal = winner.form.colourType === 3;
+  const iterations = isFlatPal ? 17 : rawLen <= 1000000 ? 12 : rawLen <= 2800000 ? 9 : 8;
+  const maxDepth = isFlatPal ? 256 : rawLen <= 1000000 ? 192 : 144;
+  const fullLenCap = isFlatPal ? 258 : bpp === 1 ? 48 : 14;
+  const maxBlocks = isFlatPal ? 36 : 32;
 
   const optZlib = optimalDeflateZlib(winner.raw, {
     iterations,
@@ -44,6 +47,7 @@ export function squeezePng(rgba, width, height) {
     maxDepth,
     rowStride,
     fullLenCap,
+    bpp,
     refineSplits: true,
     reoptSplitBlocks: true,
   });
@@ -53,15 +57,16 @@ export function squeezePng(rgba, width, height) {
     bestTotal = optTotal;
   }
 
-  // On flat palette images, if 2nd distinct candidate is within 1.5% under zlib-9, verify under optimal DEFLATE
-  if (winner.form.colourType === 3 && top.length >= 2 && top[1].size <= top[0].size * 1.015) {
+  // On flat palette images, if 2nd distinct candidate is within 0.6% under zlib-9, verify under optimal DEFLATE
+  if (isFlatPal && top.length >= 2 && top[1].size <= top[0].size * 1.006) {
     const c2 = top[1];
     const z2 = optimalDeflateZlib(c2.raw, {
-      iterations: 11,
-      maxBlocks: 24,
-      maxDepth: 96,
+      iterations: 9,
+      maxBlocks: 28,
+      maxDepth: 160,
       rowStride: width * c2.form.bpp + 1,
-      fullLenCap: 96,
+      fullLenCap: 64,
+      bpp: c2.form.bpp,
       refineSplits: true,
       reoptSplitBlocks: false,
     });

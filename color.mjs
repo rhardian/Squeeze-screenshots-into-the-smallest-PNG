@@ -140,56 +140,83 @@ function optimizePaletteOrder(u32, width, height, colours) {
     }
   }
 
-  // Only reorder opaque slice [start .. K-1] to preserve minimal tRNS length
+  // Only reorder opaque slice [start .. K-1] to preserve minimal tRNS length.
+  // When fully opaque (start === 0), pin the dominant background color (highest count) at index 0
+  // so Filter-0 rows merge their 0x00 filter byte into background runs while keeping Filter-1..4 adjacency!
   const start = nonOpaque.length;
   const m = K - start;
   if (m <= 2) return base;
 
-  // Zeng's greedy algorithm: pick strongest pair, then iteratively attach best remaining node to left or right end
+  const pinBg0 = start === 0;
+  let order;
   const used = new Uint8Array(K);
-  let bestU = start, bestV = start + 1, bestW = -1;
-  for (let u = start; u < K; u++) {
-    for (let v = u + 1; v < K; v++) {
-      const w = W[u * K + v];
-      if (w > bestW) { bestW = w; bestU = u; bestV = v; }
-    }
-  }
-  const order = [bestU, bestV];
-  used[bestU] = 1;
-  used[bestV] = 1;
 
-  // Maintain left/right weighted scores
-  for (let step = 2; step < m; step++) {
-    const len = order.length;
-    let pick = -1, pickSide = 0, pickScore = -1;
-    for (let u = start; u < K; u++) {
-      if (used[u]) continue;
-      // Score if placed on left (index 0) vs right (index len)
-      let sL = 0, sR = 0;
-      for (let j = 0; j < len; j++) {
-        const w = W[u * K + order[j]];
-        if (w > 0) {
-          sL += w * (len - j);
-          sR += w * (j + 1);
+  if (pinBg0) {
+    let bg = 0;
+    for (let u = 1; u < K; u++) if (base[u].count > base[bg].count) bg = u;
+    order = [bg];
+    used[bg] = 1;
+    for (let step = 1; step < K; step++) {
+      const len = order.length;
+      let pick = -1, pickScore = -1;
+      for (let u = 0; u < K; u++) {
+        if (used[u]) continue;
+        let s = 0;
+        for (let j = 0; j < len; j++) {
+          const w = W[u * K + order[j]];
+          if (w > 0) s += w * (j + 1);
         }
+        if (s > pickScore) { pickScore = s; pick = u; }
       }
-      if (sL > pickScore) { pickScore = sL; pick = u; pickSide = 0; }
-      if (sR > pickScore) { pickScore = sR; pick = u; pickSide = 1; }
+      if (pick === -1) {
+        for (let u = 0; u < K; u++) if (!used[u]) { pick = u; break; }
+      }
+      used[pick] = 1;
+      order.push(pick);
     }
-    if (pick === -1) {
-      for (let u = start; u < K; u++) if (!used[u]) { pick = u; break; }
+  } else {
+    // Zeng's greedy algorithm for non-opaque images
+    let bestU = start, bestV = start + 1, bestW = -1;
+    for (let u = start; u < K; u++) {
+      for (let v = u + 1; v < K; v++) {
+        const w = W[u * K + v];
+        if (w > bestW) { bestW = w; bestU = u; bestV = v; }
+      }
     }
-    used[pick] = 1;
-    if (pickSide === 0) order.unshift(pick);
-    else order.push(pick);
+    order = [bestU, bestV];
+    used[bestU] = 1;
+    used[bestV] = 1;
+
+    for (let step = 2; step < m; step++) {
+      const len = order.length;
+      let pick = -1, pickSide = 0, pickScore = -1;
+      for (let u = start; u < K; u++) {
+        if (used[u]) continue;
+        let sL = 0, sR = 0;
+        for (let j = 0; j < len; j++) {
+          const w = W[u * K + order[j]];
+          if (w > 0) {
+            sL += w * (len - j);
+            sR += w * (j + 1);
+          }
+        }
+        if (sL > pickScore) { pickScore = sL; pick = u; pickSide = 0; }
+        if (sR > pickScore) { pickScore = sR; pick = u; pickSide = 1; }
+      }
+      if (pick === -1) {
+        for (let u = start; u < K; u++) if (!used[u]) { pick = u; break; }
+      }
+      used[pick] = 1;
+      if (pickSide === 0) order.unshift(pick);
+      else order.push(pick);
+    }
   }
 
-  // Local search: adjacent & general swaps minimizing weighted L1 distance (log-weighted)
+  // Local search: swap search minimizing log-weighted L1 adjacency distance
   const pos = new Int32Array(K);
   for (let i = 0; i < start; i++) pos[i] = i;
   for (let i = 0; i < m; i++) pos[order[i]] = start + i;
 
-  // Build adjacency lists for fast evaluation
   const adjIdx = Array.from({ length: K }, () => []);
   const adjW = Array.from({ length: K }, () => []);
   for (let u = 0; u < K; u++) {
@@ -213,19 +240,18 @@ function optimizePaletteOrder(u32, width, height, colours) {
     return s;
   };
 
-  if (m <= 96) {
-    for (let pass = 0; pass < 4; pass++) {
+  if (m <= 160) {
+    const swapStart = pinBg0 ? 1 : 0;
+    for (let pass = 0; pass < 6; pass++) {
       let improved = false;
-      for (let i = 0; i < m; i++) {
+      for (let i = swapStart; i < m; i++) {
         for (let j = i + 1; j < m; j++) {
           const u = order[i], v = order[j];
           const pi = pos[u], pj = pos[v];
-          const wuv = W[u * K + v];
           const before = evalNode(u, pi) + evalNode(v, pj);
           pos[u] = pj;
           pos[v] = pi;
           const after = evalNode(u, pj) + evalNode(v, pi);
-          // Note: wuv edge counted twice in both before & after with same distance |pi-pj|, cancels out cleanly
           if (after + 1e-6 < before) {
             order[i] = v;
             order[j] = u;
@@ -240,13 +266,14 @@ function optimizePaletteOrder(u32, width, height, colours) {
     }
   }
 
-  // Flip order if needed so highest-count color is closer to 0 (helps filter byte 0 merging)
-  let wFront = 0, wBack = 0;
-  for (let i = 0; i < m; i++) {
-    wFront += base[order[i]].count * (m - i);
-    wBack += base[order[i]].count * (i + 1);
+  if (!pinBg0) {
+    let wFront = 0, wBack = 0;
+    for (let i = 0; i < m; i++) {
+      wFront += base[order[i]].count * (m - i);
+      wBack += base[order[i]].count * (i + 1);
+    }
+    if (wBack > wFront) order.reverse();
   }
-  if (wBack > wFront) order.reverse();
 
   const out = nonOpaque.slice();
   for (let i = 0; i < m; i++) out.push(base[order[i]]);

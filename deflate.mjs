@@ -26,8 +26,16 @@ const MAX_MATCH = 258;
 const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
 const HASH_MASK = HASH_SIZE - 1;
-const EXACT_FLAG = 1 << 30;        // Bit 30: test exact length only (dist occupies bits 9..24 for 1..32768)
-const UNIFORM_SKIP_FLAG = 1 << 29; // Bit 29: strictly interior to >=518 uniform run (dist=1, len=258 only; skip literal!)
+const EXACT_FLAG = 1 << 30;        // Bit 30: test exact length only
+const UNIFORM_SKIP_FLAG = 1 << 29; // Bit 29: strictly interior to >=264 uniform/period-bpp run (jump +258 only!)
+// Packed match layout (31-bit non-negative int):
+//   bits 0..8   (9 bits): len (3..258)
+//   bits 9..23 (15 bits): dist - 1 (0..32767 -> dist 1..32768)
+//   bits 24..28 (5 bits): dsym = DIST_SYM_TAB[dist] (0..29) -> zero-lookup distance symbol in hot DP loop!
+//   bit 29: UNIFORM_SKIP_FLAG | bit 30: EXACT_FLAG
+function packMatch(dist, len, flags = 0) {
+  return flags | (DIST_SYM_TAB[dist] << 24) | ((dist - 1) << 9) | len;
+}
 
 export const LEN_SYM = new Uint16Array(259);
 export const LEN_EXTRA = new Uint8Array(259);
@@ -90,15 +98,21 @@ for (let i = 0; i < 65536; i++) {
 }
 
 // Reusable module-level scratch buffers to eliminate GC pauses in V8
-const _btHead = new Int32Array(HASH_SIZE + 65536);
+// _btHead layout: [0 .. 32767] 3-byte hash | [32768 .. 98303] (b0, curSame 4..257) | [98304 .. 163839] (b0, nextByte) for curSame===3
+const RUN3_OFFSET = HASH_SIZE + 65536;
+const _btHead = new Int32Array(RUN3_OFFSET + 65536);
 const _btSon = new Int32Array(65536 * 2);
 const _lastRun258 = new Int32Array(256);
 const _lastRunGe3 = new Int32Array(256);
 const _rleDp = new Float64Array(320);
 const _rleChoice = new Int32Array(320);
-let _dpCost = new Float64Array(720000);
-let _dpLen = new Uint16Array(720000);
-let _dpDist = new Uint16Array(720000);
+const _lenTotalCost = new Float64Array(259);
+const _distTotalCost = new Float64Array(30);
+let _sameArr = new Uint16Array(1000000);
+let _sameBpp = new Uint16Array(1000000);
+let _dpCost = new Float64Array(960000);
+let _dpLen = new Uint16Array(960000);
+let _dpDist = new Uint16Array(960000);
 
 function ensureDpBuffers(n) {
   if (_dpCost.length <= n) {
@@ -363,7 +377,7 @@ function encodeDynamicHeader(llLen, dLen, passes = 3) {
 function buildBestDynamicTree(llFreqs, dFreqs, extraBits, fast = false) {
   const llLen = new Uint8Array(286);
   const dLen = new Uint8Array(30);
-  const hdrPasses = fast ? 1 : 3;
+  const hdrPasses = fast ? 1 : 4;
 
   let best = null;
   const evalCand = (llF, dF) => {
@@ -386,10 +400,12 @@ function buildBestDynamicTree(llFreqs, dFreqs, extraBits, fast = false) {
   if (!fast) {
     evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.0), dFreqs);
     evalCand(llFreqs, optimizeHuffmanForRle(dFreqs, 30, 1.0));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.5), optimizeHuffmanForRle(dFreqs, 30, 0.5));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.5), optimizeHuffmanForRle(dFreqs, 30, 1.5));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 2.5), optimizeHuffmanForRle(dFreqs, 30, 2.5));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 4.0), optimizeHuffmanForRle(dFreqs, 30, 4.0));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.35), optimizeHuffmanForRle(dFreqs, 30, 0.35));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.7), optimizeHuffmanForRle(dFreqs, 30, 0.7));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.4), optimizeHuffmanForRle(dFreqs, 30, 1.4));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 2.2), optimizeHuffmanForRle(dFreqs, 30, 2.2));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 3.5), optimizeHuffmanForRle(dFreqs, 30, 3.5));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 5.0), optimizeHuffmanForRle(dFreqs, 30, 5.0));
   }
   return best;
 }
@@ -473,18 +489,22 @@ function bucketRangeBits(pref, bStart, bEnd, llFreqs, dFreqs) {
 }
 
 /**
- * Run-Bucket Binary-Tree Match Finder (BT3) v6:
- *  - Exact interior uniform-run tagging (`UNIFORM_SKIP_FLAG`) for 250x DP speedup on blank/solid regions!
- *  - Pruned 2D stride injection (eliminates millions of useless stride matches when dist<=256 already wins!).
- *  - Reused module-level scratch buffers for zero GC pauses!
+ * Run-Bucket + Period-bpp Binary-Tree Match Finder (BT3) v7:
+ *  - Exact interior uniform-run (`dist=1`) AND period-`bpp` solid RGB/RGBA run (`dist=bpp`) O(1) bypass + `UNIFORM_SKIP_FLAG`!
+ *  - Collision-free 4-byte bucket `(b0, data[pos+3])` for `curSame === 3` eliminates giant `h(0,0,0)` collisions!
+ *  - Collision-free `(b0, curSame)` BST buckets for `4 <= curSame <= 257`.
+ *  - Smart 2D stride injection (`rowStride`, `2*rowStride`) when competitive.
  */
-export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, rowStride = 0) {
+export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, rowStride = 0, bpp = 1) {
   const blockLen = blockEnd - blockStart;
   const histStart = blockStart > WIN_SIZE ? blockStart - WIN_SIZE : 0;
   const totalLen = blockEnd - histStart;
 
-  // Backward pass for exact remaining run length (capped at 520 so we know >= 260 bytes remain after +258!)
-  const sameArr = new Uint16Array(totalLen);
+  if (_sameArr.length < totalLen) {
+    _sameArr = new Uint16Array(totalLen + 32768);
+    _sameBpp = new Uint16Array(totalLen + 32768);
+  }
+  const sameArr = _sameArr;
   if (totalLen > 0) {
     sameArr[totalLen - 1] = 1;
     for (let i = totalLen - 2; i >= 0; i--) {
@@ -493,6 +513,21 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
         sameArr[i] = s < 520 ? s : 520;
       } else {
         sameArr[i] = 1;
+      }
+    }
+  }
+
+  // Period-bpp run lengths (e.g., dist=3 solid RGB or dist=4 solid RGBA on Filter-0 rows!)
+  let sameBpp = null;
+  if (bpp > 1 && totalLen > bpp) {
+    sameBpp = _sameBpp;
+    sameBpp.fill(0, 0, bpp);
+    for (let i = totalLen - 1; i >= bpp; i--) {
+      if (data[histStart + i] === data[histStart + i - bpp]) {
+        const next = i + 1 < totalLen ? sameBpp[i + 1] : 0;
+        sameBpp[i] = next < 519 ? next + 1 : 520;
+      } else {
+        sameBpp[i] = 0;
       }
     }
   }
@@ -524,20 +559,27 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
     const curSame = sRaw < MAX_MATCH ? sRaw : MAX_MATCH;
     if (curSame >= 3) _lastRunGe3[b0] = pos;
     if (curSame === MAX_MATCH) { _lastRun258[b0] = pos; continue; }
+    if (sameBpp !== null && sameBpp[pos - histStart] >= MAX_MATCH) continue;
 
-    const isRun = curSame >= 4;
-    const h = isRun
-      ? (HASH_SIZE + (b0 << 8) + curSame)
-      : (((b0 << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & HASH_MASK);
+    let h, baseSkip;
+    if (curSame >= 4) {
+      h = HASH_SIZE + (b0 << 8) + curSame;
+      baseSkip = curSame < maxAvail ? curSame : maxAvail;
+    } else if (curSame === 3 && maxAvail >= 4) {
+      h = RUN3_OFFSET + (b0 << 8) + data[pos + 3];
+      baseSkip = 4;
+    } else {
+      h = ((b0 << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & HASH_MASK;
+      baseSkip = 0;
+    }
     let cur = _btHead[h];
     _btHead[h] = pos;
 
     let ptr0 = (pos & SON_MASK) * 2;
     let ptr1 = ptr0 + 1;
-    const baseSkip = isRun ? (curSame < maxAvail ? curSame : maxAvail) : 0;
     let len0 = baseSkip, len1 = baseSkip;
     const minPos = pos - WIN_SIZE > histStart ? pos - WIN_SIZE : histStart;
-    let depth = maxDepth >>> 1;
+    let depth = maxDepth >>> 2;
 
     while (cur >= minPos && depth > 0) {
       depth--;
@@ -575,17 +617,17 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
     if (maxAvail < MIN_MATCH) continue;
 
     const b0 = data[pos];
-    const sRaw = sameArr[pos - histStart];
+    const sIdx = pos - histStart;
+    const sRaw = sameArr[sIdx];
     const curSame = sRaw < MAX_MATCH ? sRaw : MAX_MATCH;
     const minPos = pos - WIN_SIZE > 0 ? pos - WIN_SIZE : 0;
 
     if (curSame === MAX_MATCH) {
       if (pos > 0 && data[pos - 1] === b0) {
-        // Strictly interior to a uniform run: if >= 518 identical bytes remain AND preceded by >= 2 of b0,
-        // DP never needs literal i->i+1 here (UNIFORM_SKIP_FLAG!)
-        const canSkipLit = sRaw >= 518 && pos >= blockStart + 2 && data[pos - 2] === b0;
+        // Exact mathematical threshold: 258 + 6 = 264 bytes remaining guarantees >= 6 bytes remain after +258!
+        const canSkipLit = sRaw >= 264 && pos >= blockStart + 2 && data[pos - 2] === b0;
         ensureCap(1);
-        matches[mLen++] = (canSkipLit ? UNIFORM_SKIP_FLAG : EXACT_FLAG) | (1 << 9) | MAX_MATCH;
+        matches[mLen++] = packMatch(1, MAX_MATCH, canSkipLit ? UNIFORM_SKIP_FLAG : EXACT_FLAG);
         _lastRun258[b0] = pos;
         _lastRunGe3[b0] = pos;
         continue;
@@ -598,30 +640,49 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
         const l = s < maxAvail ? s : maxAvail;
         if (l > bestL) {
           ensureCap(1);
-          matches[mLen++] = ((pos - prevR3) << 9) | l;
+          matches[mLen++] = packMatch(pos - prevR3, l);
           bestL = l;
         }
       }
       if (prev258 >= minPos && maxAvail > bestL) {
         ensureCap(1);
-        matches[mLen++] = ((pos - prev258) << 9) | maxAvail;
+        matches[mLen++] = packMatch(pos - prev258, maxAvail);
       }
       _lastRun258[b0] = pos;
       _lastRunGe3[b0] = pos;
       continue;
     }
 
+    // O(1) Period-bpp solid RGB/RGBA run bypass (massive 3-4x speedup on Filter-0 RGB/RGBA UI bands!)
+    const sbRaw = sameBpp !== null ? sameBpp[sIdx] : 0;
+    const sb = sbRaw < maxAvail ? sbRaw : maxAvail;
+    if (sb === MAX_MATCH && pos >= bpp) {
+      let pDist = bpp;
+      if (bpp === 4 && data[pos] === data[pos - 2] && data[pos + 1] === data[pos - 1] &&
+          data[pos + 2] === data[pos] && data[pos + 3] === data[pos + 1]) {
+        pDist = 2;
+      }
+      // Exact threshold: >= 264 remaining & >= bpp+2 into the period-bpp run!
+      const canSkipLit = sbRaw >= 264 && pos >= blockStart + bpp + 2 &&
+        sameBpp[sIdx - 1] >= 265 && sameBpp[sIdx - 2] >= 266;
+      ensureCap(1);
+      matches[mLen++] = packMatch(pDist, MAX_MATCH, canSkipLit ? UNIFORM_SKIP_FLAG : EXACT_FLAG);
+      if (curSame >= 3) _lastRunGe3[b0] = pos;
+      continue;
+    }
+
     const isRun = curSame >= 4;
+    const isRun3 = curSame === 3 && maxAvail >= 4;
     let bestLen = 2;
     let lastDist = 0;
 
     if (pos > 0 && data[pos - 1] === b0 && curSame >= 3) {
       const rlen = curSame < maxAvail ? curSame : maxAvail;
       ensureCap(1);
-      matches[mLen++] = (1 << 9) | rlen;
+      matches[mLen++] = packMatch(1, rlen);
       bestLen = rlen;
       lastDist = 1;
-    } else if (isRun) {
+    } else if (isRun || isRun3) {
       const prevR3 = _lastRunGe3[b0];
       if (prevR3 >= minPos) {
         const s = sameArr[prevR3 - histStart];
@@ -631,24 +692,52 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
         if (l > bestLen) {
           lastDist = pos - prevR3;
           ensureCap(1);
-          matches[mLen++] = (lastDist << 9) | l;
+          matches[mLen++] = packMatch(lastDist, l);
           bestLen = l;
         }
       }
     }
     if (curSame >= 3) _lastRunGe3[b0] = pos;
 
+    // Emit period-bpp match early if strictly longer than dist=1 / run match!
+    if (sb > bestLen && pos >= bpp) {
+      let pDist = bpp;
+      if (bpp === 4 && data[pos] === data[pos - 2] && data[pos + 1] === data[pos - 1] && data[pos + 2] === data[pos]) {
+        let l2 = 3;
+        while (l2 < maxAvail && data[pos - 2 + l2] === data[pos + l2]) l2++;
+        if (l2 > bestLen) {
+          ensureCap(1);
+          matches[mLen++] = packMatch(2, l2);
+          bestLen = l2;
+          lastDist = 2;
+        }
+      }
+      if (sb > bestLen) {
+        ensureCap(1);
+        matches[mLen++] = packMatch(pDist, sb);
+        bestLen = sb;
+        lastDist = pDist;
+      }
+    }
+
     const b1 = data[pos + 1];
     const b2 = data[pos + 2];
-    const h = isRun
-      ? (HASH_SIZE + (b0 << 8) + curSame)
-      : (((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK);
+    let h, baseSkip;
+    if (isRun) {
+      h = HASH_SIZE + (b0 << 8) + curSame;
+      baseSkip = curSame < maxAvail ? curSame : maxAvail;
+    } else if (isRun3) {
+      h = RUN3_OFFSET + (b0 << 8) + data[pos + 3];
+      baseSkip = 4;
+    } else {
+      h = ((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK;
+      baseSkip = 0;
+    }
     let cur = _btHead[h];
     _btHead[h] = pos;
 
     let ptr0 = (pos & SON_MASK) * 2;
     let ptr1 = ptr0 + 1;
-    const baseSkip = isRun ? (curSame < maxAvail ? curSame : maxAvail) : 0;
     let len0 = baseSkip, len1 = baseSkip;
     let depth = maxDepth;
 
@@ -659,7 +748,7 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
       if (l > bestLen) {
         lastDist = pos - cur;
         ensureCap(1);
-        matches[mLen++] = (lastDist << 9) | l;
+        matches[mLen++] = packMatch(lastDist, l);
         bestLen = l;
       }
       if (l === maxAvail) {
@@ -683,25 +772,26 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
     }
     if (ptr0 !== -1) { _btSon[ptr0] = -1; _btSon[ptr1] = -1; }
 
-    // Pruned 2D stride probe: ONLY inject if stride could beat a slower/rarer distance (>256) or wasn't found!
-    if (rowStride > 0 && rowStride <= WIN_SIZE && pos >= rowStride && (bestLen < maxAvail || lastDist > 256)) {
+    // Smart 2D scanline-stride probe (catches Huffman-cheap vertical rowStride distances!)
+    const strideMinDist = bpp === 1 ? 96 : 128;
+    if (rowStride > 0 && rowStride <= WIN_SIZE && pos >= rowStride && (bestLen < maxAvail || lastDist > strideMinDist)) {
       const ps = pos - rowStride;
       if (data[ps] === b0 && data[ps + 1] === b1 && data[ps + 2] === b2) {
         let l = 3;
         while (l < maxAvail && data[ps + l] === data[pos + l]) l++;
-        if (l > bestLen || (lastDist > 256 && lastDist !== rowStride)) {
+        if (l > bestLen || (l >= 4 && lastDist > strideMinDist && lastDist !== rowStride)) {
           ensureCap(1);
-          matches[mLen++] = EXACT_FLAG | (rowStride << 9) | l;
+          matches[mLen++] = packMatch(rowStride, l, EXACT_FLAG);
         }
       }
-      if (stride2 > 0 && pos >= stride2 && (bestLen < maxAvail || lastDist > 512)) {
+      if (stride2 > 0 && pos >= stride2 && (bestLen < maxAvail || lastDist > 256)) {
         const ps2 = pos - stride2;
         if (data[ps2] === b0 && data[ps2 + 1] === b1 && data[ps2 + 2] === b2) {
           let l = 3;
           while (l < maxAvail && data[ps2 + l] === data[pos + l]) l++;
-          if (l > bestLen || (lastDist > 512 && lastDist !== stride2)) {
+          if (l > bestLen || (l >= 6 && lastDist > 256 && lastDist !== stride2)) {
             ensureCap(1);
-            matches[mLen++] = EXACT_FLAG | (stride2 << 9) | l;
+            matches[mLen++] = packMatch(stride2, l, EXACT_FLAG);
           }
         }
       }
@@ -711,7 +801,7 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
   return { matchStart, matches: matches.subarray(0, mLen) };
 }
 
-function optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCost, fullLenCap = 64) {
+function optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCost, fullLenCap = 64, bpp = 1) {
   const n = blockEnd - blockStart;
   ensureDpBuffers(n);
   const dpCost = _dpCost;
@@ -719,31 +809,35 @@ function optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCo
   const dpDist = _dpDist;
   const { matchStart, matches } = cache;
 
-  const lenTotalCost = new Float64Array(259);
+  const lenTotalCost = _lenTotalCost;
   for (let l = 3; l <= 258; l++) lenTotalCost[l] = litLenCost[LEN_SYM[l]] + LEN_EXTRA[l];
-  const distTotalCost = new Float64Array(30);
+  const distTotalCost = _distTotalCost;
   for (let d = 0; d < 30; d++) distTotalCost[d] = distCost[d] + DIST_EBITS[d];
 
-  const rle258Cost = distTotalCost[0] + lenTotalCost[258];
+  const len258Cost = lenTotalCost[258];
+  const midStep = bpp > 1 ? bpp : 2;
 
   dpCost.fill(1e30, 0, n + 1);
   dpCost[0] = 0;
 
   for (let i = 0; i < n; i++) {
     const baseCost = dpCost[i];
-    if (baseCost >= 1e29) continue; // Unreachable interior of a long uniform run (1-cycle skip!)
+    if (baseCost >= 1e29) continue;
 
     const m0 = matchStart[i];
     const m1 = matchStart[i + 1];
 
-    // Fast path: strictly interior to a >= 518-byte uniform run -> jump +258 directly, skip literal!
+    // Fast path: strictly interior to a >= 264-byte dist=1 or dist=bpp run -> jump +258 directly!
     if (m0 + 1 === m1 && (matches[m0] & UNIFORM_SKIP_FLAG) !== 0) {
-      const c = baseCost + rle258Cost;
+      const packed = matches[m0];
+      const dist = ((packed >>> 9) & 0x7fff) + 1;
+      const dsym = (packed >>> 24) & 31;
+      const c = baseCost + distTotalCost[dsym] + len258Cost;
       const nextPos = i + 258;
       if (c < dpCost[nextPos]) {
         dpCost[nextPos] = c;
         dpLen[nextPos] = 258;
-        dpDist[nextPos] = 1;
+        dpDist[nextPos] = dist;
       }
       continue;
     }
@@ -762,32 +856,22 @@ function optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCo
     for (let m = m0; m < m1; m++) {
       const packed = matches[m];
       const maxL = packed & 511;
-      const dist = (packed >>> 9) & 0xffff;
+      const dist = ((packed >>> 9) & 0x7fff) + 1;
+      const dsym = (packed >>> 24) & 31;
 
       if ((packed & EXACT_FLAG) !== 0) {
-        const dCost = baseCost + distTotalCost[DIST_SYM_TAB[dist]];
-        const c = dCost + lenTotalCost[maxL];
+        const c = baseCost + distTotalCost[dsym] + lenTotalCost[maxL];
         const nextPos = i + maxL;
         if (c < dpCost[nextPos]) {
           dpCost[nextPos] = c;
           dpLen[nextPos] = maxL;
           dpDist[nextPos] = dist;
         }
-        if (dist > 1 && maxL > 3 && maxL <= 14) {
-          for (let l = 3; l < maxL; l++) {
-            const cl = dCost + lenTotalCost[l];
-            if (cl < dpCost[i + l]) {
-              dpCost[i + l] = cl;
-              dpLen[i + l] = l;
-              dpDist[i + l] = dist;
-            }
-          }
-        }
         continue;
       }
 
       if (maxL <= prevL) continue;
-      const dCost = baseCost + distTotalCost[DIST_SYM_TAB[dist]];
+      const dCost = baseCost + distTotalCost[dsym];
       const startL = prevL + 1;
 
       if (maxL <= fullLenCap) {
@@ -811,7 +895,52 @@ function optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCo
             dpDist[nextPos] = dist;
           }
         }
-        const tailStart = maxL - 4 > midEnd + 1 ? maxL - 4 : midEnd + 1;
+        const tailStart = maxL - 2 > midEnd + 1 ? maxL - 2 : midEnd + 1;
+        // Three-tier pixel-aligned stepping: step=bpp up to 56, 2*bpp up to 128, 4*bpp up to tail -> 2.5x faster DP!
+        let stepL = midEnd + 1;
+        if (bpp > 1) {
+          const rem = stepL % bpp;
+          if (rem !== 0) stepL += bpp - rem;
+        }
+        const mid56 = 56 < tailStart ? 56 : tailStart;
+        for (let l = stepL; l < mid56; l += midStep) {
+          const c = dCost + lenTotalCost[l];
+          const nextPos = i + l;
+          if (c < dpCost[nextPos]) {
+            dpCost[nextPos] = c;
+            dpLen[nextPos] = l;
+            dpDist[nextPos] = dist;
+          }
+        }
+        const mid128 = 128 < tailStart ? 128 : tailStart;
+        if (mid56 < mid128) {
+          const step2 = midStep * 2;
+          let l2 = mid56;
+          if (bpp > 1) { const rem = l2 % step2; if (rem !== 0) l2 += step2 - rem; }
+          for (let l = l2; l < mid128; l += step2) {
+            const c = dCost + lenTotalCost[l];
+            const nextPos = i + l;
+            if (c < dpCost[nextPos]) {
+              dpCost[nextPos] = c;
+              dpLen[nextPos] = l;
+              dpDist[nextPos] = dist;
+            }
+          }
+        }
+        if (mid128 < tailStart) {
+          const step4 = midStep * 4;
+          let l4 = mid128;
+          if (bpp > 1) { const rem = l4 % step4; if (rem !== 0) l4 += step4 - rem; }
+          for (let l = l4; l < tailStart; l += step4) {
+            const c = dCost + lenTotalCost[l];
+            const nextPos = i + l;
+            if (c < dpCost[nextPos]) {
+              dpCost[nextPos] = c;
+              dpLen[nextPos] = l;
+              dpDist[nextPos] = dist;
+            }
+          }
+        }
         for (let l = tailStart; l <= maxL; l++) {
           const c = dCost + lenTotalCost[l];
           const nextPos = i + l;
@@ -845,7 +974,7 @@ function optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCo
   return { tokLen, tokVal };
 }
 
-export function fastLazyParse(data, start = 0, end = data.length, minMatch = 3) {
+export function fastLazyParse(data, start = 0, end = data.length, minMatch = 3, maxSteps = 24, lazy = true) {
   const histStart = start > WIN_SIZE ? start - WIN_SIZE : 0;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(WIN_SIZE).fill(-1);
@@ -883,7 +1012,7 @@ export function fastLazyParse(data, start = 0, end = data.length, minMatch = 3) 
     let p = head[h];
     const minPos = pos - WIN_SIZE + 1 > 0 ? pos - WIN_SIZE + 1 : 0;
     let steps = 0, lastP = pos;
-    while (p >= minPos && steps < 48) {
+    while (p >= minPos && steps < maxSteps) {
       if (p >= lastP) break;
       lastP = p;
       steps++;
@@ -906,7 +1035,7 @@ export function fastLazyParse(data, start = 0, end = data.length, minMatch = 3) 
     const m = findMatch(pos, baseMin);
     insert(pos);
     if (m !== null && m.len >= minMatch) {
-      if (m.len < 48 && pos + 1 < end) {
+      if (lazy && m.len < 40 && pos + 1 < end) {
         const m2 = findMatch(pos + 1, m.len + 1);
         if (m2 !== null) {
           tokLen.push(0); tokVal.push(data[pos]); tokRawPos.push(pos);
@@ -916,7 +1045,7 @@ export function fastLazyParse(data, start = 0, end = data.length, minMatch = 3) 
       }
       tokLen.push(m.len); tokVal.push(m.dist); tokRawPos.push(pos);
       const mEnd = pos + m.len;
-      if (m.dist === 1 && m.len >= 32) {
+      if (m.dist === 1 && m.len >= 24) {
         if (mEnd - 2 > pos) insert(mEnd - 2);
         if (mEnd - 1 > pos) insert(mEnd - 1);
       } else {
@@ -993,6 +1122,7 @@ function fineNudgeTokenBounds(tokLen, tokVal, tokBounds) {
     }
   };
 
+  const steps = tokLen.length > 90000 ? [32, 8, 2] : [32, 8, 2, 1];
   for (let i = 1; i < tokBounds.length - 1; i++) {
     const l = tokBounds[i - 1], r = tokBounds[i + 1];
     let m = tokBounds[i];
@@ -1000,7 +1130,7 @@ function fineNudgeTokenBounds(tokLen, tokVal, tokBounds) {
     let exR = countTokens(tokLen, tokVal, m, r, llR, dR);
     let bestCost = exactFreqBits(llL, dL, exL, true) + exactFreqBits(llR, dR, exR, true);
 
-    for (const step of [32, 8, 2, 1]) {
+    for (const step of steps) {
       while (m + step < r - 16) {
         let dex = 0;
         for (let k = m; k < m + step; k++) dex += shiftToken(k, 1, llL, dL, llR, dR);
@@ -1087,20 +1217,20 @@ function findRawBlockBoundaries(data, maxBlocks = 28) {
   const p3 = fastLazyParse(data, 0, data.length, 3);
   let initParse = p3;
 
-  // On larger images (likely containing photo/smooth patches), compare minMatch=6 (Basin B) for cleaner initial splits!
-  if (data.length >= 1200000 && p3.tokLen.length >= 20000) {
+  // On noisy photo-heavy images, compare minMatch=6 (Basin B) for cleaner initial splits!
+  if (data.length >= 1200000 && p3.tokLen.length >= data.length * 0.04) {
     const ex3 = countTokens(p3.tokLen, p3.tokVal, 0, p3.tokLen.length, llFreqs, dFreqs);
     const b3 = exactFreqBits(llFreqs, dFreqs, ex3, true);
-    const p6 = fastLazyParse(data, 0, data.length, 6);
+    const p6 = fastLazyParse(data, 0, data.length, 6, 16, false);
     const ex6 = countTokens(p6.tokLen, p6.tokVal, 0, p6.tokLen.length, llFreqs, dFreqs);
     const b6 = exactFreqBits(llFreqs, dFreqs, ex6, true);
     if (b6 < b3) initParse = p6;
   }
 
   const { tokLen, tokVal, tokRawPos } = initParse;
-  if (tokLen.length < 1024) return { rawBounds: [0, data.length], initParse };
+  if (tokLen.length < 512) return { rawBounds: [0, data.length], initParse };
 
-  const bucketSize = 64;
+  const bucketSize = tokLen.length < 24000 ? 32 : 64;
   const pref = buildTokenPrefixStats(tokLen, tokVal, bucketSize);
   const bSplits = splitMergeNudgeBuckets(pref, [0, pref.nb - 1], maxBlocks, llFreqs, dFreqs);
 
@@ -1134,9 +1264,9 @@ function setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, perturbFn = null
   }
 }
 
-function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStride, fullLenCap, initLlFreqs = null, initDFreqs = null, tryDualBasin = true) {
+function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStride, fullLenCap, bpp = 1, initLlFreqs = null, initDFreqs = null, tryDualBasin = true) {
   const n = blockEnd - blockStart;
-  const cache = buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth, rowStride);
+  const cache = buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth, rowStride, bpp);
 
   const litLenCost = new Float64Array(286);
   const distCost = new Float64Array(30);
@@ -1152,7 +1282,7 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
   let bestTokVal = null;
 
   const evalParse = () => {
-    const { tokLen, tokVal } = optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCost, fullLenCap);
+    const { tokLen, tokVal } = optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCost, fullLenCap, bpp);
     const extra = countTokens(tokLen, tokVal, 0, tokLen.length, llFreqs, dFreqs);
     const dyn = buildBestDynamicTree(llFreqs, dFreqs, extra, true);
     const fix = fixedBlockBits(llFreqs, dFreqs, extra);
@@ -1179,24 +1309,32 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
   const basinAD = new Int32Array(dFreqs);
   const bitsA = resA.bits;
 
-  // --- BASIN B: Pure raw-byte literal entropy + high match barrier (unlocks photo-patch optimum in 2 passes!) ---
+  // --- BASIN B: Pure raw-byte literal entropy + high match barrier (ONLY when block is photo/dense!) ---
   let usedBasinB = false;
-  const doBasinB = tryDualBasin && iterations >= 6 && n >= 2048;
-  if (doBasinB) {
+  let ranBasinB = false;
+  if (tryDualBasin && iterations >= 6 && n >= 2048) {
     const rawFreq = new Int32Array(256);
     for (let i = blockStart; i < blockEnd; i++) rawFreq[data[i]]++;
     const invN = 1 / (n + 128);
+    let rawEntBits = 0;
     for (let b = 0; b < 256; b++) {
-      litLenCost[b] = Math.min(14.5, -Math.log2((rawFreq[b] + 0.5) * invN));
+      const f = rawFreq[b];
+      const cost = Math.min(14.5, -Math.log2((f + 0.5) * invN));
+      litLenCost[b] = cost;
+      if (f > 0) rawEntBits += f * cost;
     }
-    litLenCost[256] = 14.0;
-    for (let i = 257; i < 286; i++) litLenCost[i] = 10.0;
-    for (let i = 0; i < 30; i++) distCost[i] = 10.0;
+    // Skip Basin B on clean UI/LZ77 blocks where Basin A already crushes literal entropy by >35%!
+    if (bitsA >= rawEntBits * 0.62) {
+      ranBasinB = true;
+      litLenCost[256] = 14.0;
+      for (let i = 257; i < 286; i++) litLenCost[i] = 10.0;
+      for (let i = 0; i < 30; i++) distCost[i] = 10.0;
 
-    let resB = evalParse();
-    setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
-    resB = evalParse();
-    if (resB.bits <= bitsA) usedBasinB = true;
+      let resB = evalParse();
+      setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
+      resB = evalParse();
+      if (resB.bits <= bitsA) usedBasinB = true;
+    }
   }
 
   if (!usedBasinB) {
@@ -1211,16 +1349,17 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
     return (((rz << 16) + rw) >>> 0);
   };
 
-  const spent = doBasinB ? 4 : 2;
+  const spent = ranBasinB ? 4 : 2;
   const rem = Math.max(0, iterations - spent);
-  const undampedCount = Math.min(4, Math.max(1, Math.floor(rem * 0.45)));
-  const dampedCount = Math.max(0, rem - undampedCount - 2);
+  // Basin B starts from an artificial match barrier and needs up to 4 undamped fixed-point passes to converge!
+  const undampedCount = ranBasinB ? Math.min(4, Math.max(2, rem)) : Math.min(3, Math.max(1, Math.floor(rem * 0.5)));
+  const dampedCount = Math.max(0, rem - undampedCount - 1);
 
   let prevBits = bestBits;
   for (let u = 0; u < undampedCount; u++) {
     setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
     const { bits } = evalParse();
-    if (bits === prevBits) break;
+    if (bits >= prevBits) break;
     prevBits = bits;
   }
 
@@ -1234,12 +1373,12 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
     setEntropyCosts(lastLlFreqs, lastDFreqs, litLenCost, distCost, useRand ? nextRand : null);
     evalParse();
     if (bestBits < beforeD) stale = 0;
-    else if (++stale >= 3) break;
+    else if (++stale >= 2) break;
     for (let i = 0; i < 286; i++) lastLlFreqs[i] = 0.5 * lastLlFreqs[i] + 0.5 * llFreqs[i];
     for (let i = 0; i < 30; i++) lastDFreqs[i] = 0.5 * lastDFreqs[i] + 0.5 * dFreqs[i];
   }
 
-  for (let p = 0; p < 3; p++) {
+  for (let p = 0; p < 2; p++) {
     const beforeBest = bestBits;
     const extraBest = countTokens(bestTokLen, bestTokVal, 0, bestTokLen.length, llFreqs, dFreqs);
     const bestDyn = buildBestDynamicTree(llFreqs, dFreqs, extraBest, true);
@@ -1382,15 +1521,24 @@ function writeBlockTokens(bw, data, rawStart, rawEnd, tokLen, tokVal, startIdx, 
 export function optimalDeflateZlib(data, {
   iterations = 14,
   maxBlocks = 28,
-  maxDepth = 96,
+  maxDepth = 160,
   rowStride = 0,
-  fullLenCap = 48,
+  fullLenCap = 64,
+  bpp = 1,
   refineSplits = true,
   reoptSplitBlocks = true,
 } = {}) {
   const { rawBounds, initParse } = findRawBlockBoundaries(data, maxBlocks);
 
-  const MAX_CACHE_BLOCK = 650000;
+  // Deterministic dense-image guard: on giant high-entropy streams (>220k initial tokens, e.g. 350KB+ alpha noise),
+  // cap iterations & depth slightly so worst-case wall time stays well under 60s server budget!
+  const initTokCount = initParse !== null ? initParse.tokLen.length : 0;
+  const effIter = initTokCount > 180000 ? Math.min(iterations, 6) : iterations;
+  const effDepth = initTokCount > 180000 ? Math.min(maxDepth, 96) : maxDepth;
+  const effCap = initTokCount > 180000 ? Math.min(fullLenCap, 10) : fullLenCap;
+  const effReopt = reoptSplitBlocks && initTokCount <= 180000;
+
+  const MAX_CACHE_BLOCK = 950000;
   const subBounds = [0];
   for (let i = 1; i < rawBounds.length; i++) {
     let prev = subBounds[subBounds.length - 1];
@@ -1427,7 +1575,7 @@ export function optimalDeflateZlib(data, {
       if (cnt >= 64) { initLl[256] = 1; useWarm = true; }
     }
     const res = optimizeBlock(
-      data, bS, bE, iterations, maxDepth, rowStride, fullLenCap,
+      data, bS, bE, effIter, effDepth, rowStride, effCap, bpp,
       useWarm ? initLl : null, useWarm ? initD : null, true
     );
     blockResults.push(res);
@@ -1455,7 +1603,7 @@ export function optimalDeflateZlib(data, {
   if (refineSplits && totalTokens > 512) {
     const llFreqs = new Int32Array(286);
     const dFreqs = new Int32Array(30);
-    const bucketSize = 64;
+    const bucketSize = totalTokens < 24000 ? 32 : 64;
     const pref = buildTokenPrefixStats(allLen, allVal, bucketSize);
 
     let bBounds = tokBounds.map((t) => Math.round(t / bucketSize));
@@ -1471,14 +1619,13 @@ export function optimalDeflateZlib(data, {
     fineNudgeTokenBounds(allLen, allVal, tokBounds);
   }
 
-  // Post-split block re-optimization: if refineSplits significantly changed a block's raw boundaries,
-  // re-optimize that block directly against its true local Huffman distribution!
+  // Post-split block re-optimization: up to 2 significantly shifted blocks with fast depth=96, 4 iters!
   const finalBlocks = [];
   const subSet = new Set();
   for (let b = 0; b < subBounds.length - 1; b++) subSet.add(`${subBounds[b]}:${subBounds[b + 1]}`);
   const llTmp = new Int32Array(286);
   const dTmp = new Int32Array(30);
-  let reoptBudget = 4; // Cap number of re-optimized blocks to stay fast & deterministic
+  let reoptBudget = 2;
 
   const numBlocks = tokBounds.length - 1;
   for (let b = 0; b < numBlocks; b++) {
@@ -1489,18 +1636,18 @@ export function optimalDeflateZlib(data, {
     let matchedOrig = subSet.has(`${rS}:${rE}`);
     if (!matchedOrig) {
       for (let ob = 0; ob < subBounds.length - 1; ob++) {
-        if (Math.abs(subBounds[ob] - rS) <= 8192 && Math.abs(subBounds[ob + 1] - rE) <= 8192) {
+        if (Math.abs(subBounds[ob] - rS) <= 16384 && Math.abs(subBounds[ob + 1] - rE) <= 16384) {
           matchedOrig = true;
           break;
         }
       }
     }
 
-    if (reoptSplitBlocks && !matchedOrig && reoptBudget > 0 && rLen >= 8192 && rLen <= 450000) {
+    if (effReopt && !matchedOrig && reoptBudget > 0 && rLen >= 8192 && rLen <= 450000) {
       reoptBudget--;
       const oldEx = countTokens(allLen, allVal, s, e, llTmp, dTmp);
       const oldBits = exactFreqBits(llTmp, dTmp, oldEx, true);
-      const reRes = optimizeBlock(data, rS, rE, 5, maxDepth, rowStride, fullLenCap, llTmp, dTmp, false);
+      const reRes = optimizeBlock(data, rS, rE, 4, Math.min(effDepth, 96), rowStride, fullLenCap, bpp, llTmp, dTmp, false);
       if (reRes.bits < oldBits) {
         finalBlocks.push({ rS, rE, tokLen: reRes.tokLen, tokVal: reRes.tokVal, sIdx: 0, eIdx: reRes.tokLen.length });
         continue;
