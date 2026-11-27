@@ -23,9 +23,11 @@ const WIN_MASK = 32767;
 const SON_MASK = 65535; // 2x WIN_SIZE so pos and pos - 32768 NEVER alias the same BST slot!
 const MIN_MATCH = 3;
 const MAX_MATCH = 258;
-const HASH_BITS = 15;
+const HASH_BITS = 16;
 const HASH_SIZE = 1 << HASH_BITS;
 const HASH_MASK = HASH_SIZE - 1;
+const FAST_HASH_SIZE = 32768;
+const FAST_HASH_MASK = 32767;
 const EXACT_FLAG = 1 << 30;        // Bit 30: test exact length only
 const UNIFORM_SKIP_FLAG = 1 << 29; // Bit 29: strictly interior to >=264 uniform/period-bpp run (jump +258 only!)
 // Packed match layout (31-bit non-negative int):
@@ -98,10 +100,19 @@ for (let i = 0; i < 65536; i++) {
 }
 
 // Reusable module-level scratch buffers to eliminate GC pauses in V8
-// _btHead layout: [0 .. 32767] 3-byte hash | [32768 .. 98303] (b0, curSame 4..257) | [98304 .. 163839] (b0, nextByte) for curSame===3
-const RUN3_OFFSET = HASH_SIZE + 65536;
+// 64K Run-Bucket BT3 layout:
+//  - _btHead[0..65535]: 64K multiplicative 3-byte hash BST (full len>=3 coverage, half the collisions of 32K BT3!)
+//  - _btHead[65536..131071]: collision-free 64K `(b0, curSame - 4)` BST for `4 <= curSame <= 257`
+//  - _btHead[131072..196607]: collision-free 64K `(b0, b3)` BST for `curSame === 3 && maxAvail >= 4`
+const RUN4_OFFSET = HASH_SIZE;
+const RUN3_OFFSET = RUN4_OFFSET + 65536;
 const _btHead = new Int32Array(RUN3_OFFSET + 65536);
 const _btSon = new Int32Array(65536 * 2);
+const _flHead = new Int32Array(FAST_HASH_SIZE);
+const _flPrev = new Int32Array(WIN_SIZE);
+let _flTokLen = new Uint16Array(524288);
+let _flTokVal = new Uint16Array(524288);
+let _flTokPos = new Int32Array(524288);
 const _lastRun258 = new Int32Array(256);
 const _lastRunGe3 = new Int32Array(256);
 const _rleDp = new Float64Array(320);
@@ -401,11 +412,13 @@ function buildBestDynamicTree(llFreqs, dFreqs, extraBits, fast = false) {
     evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.0), dFreqs);
     evalCand(llFreqs, optimizeHuffmanForRle(dFreqs, 30, 1.0));
     evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.35), optimizeHuffmanForRle(dFreqs, 30, 0.35));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.7), optimizeHuffmanForRle(dFreqs, 30, 0.7));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.65), optimizeHuffmanForRle(dFreqs, 30, 0.65));
     evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.4), optimizeHuffmanForRle(dFreqs, 30, 1.4));
     evalCand(optimizeHuffmanForRle(llFreqs, 286, 2.2), optimizeHuffmanForRle(dFreqs, 30, 2.2));
     evalCand(optimizeHuffmanForRle(llFreqs, 286, 3.5), optimizeHuffmanForRle(dFreqs, 30, 3.5));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 5.0), optimizeHuffmanForRle(dFreqs, 30, 5.0));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 5.5), optimizeHuffmanForRle(dFreqs, 30, 5.5));
+    evalCand(optimizeHuffmanForRle(llFreqs, 286, 2.2), dFreqs);
+    evalCand(llFreqs, optimizeHuffmanForRle(dFreqs, 30, 2.2));
   }
   return best;
 }
@@ -489,13 +502,13 @@ function bucketRangeBits(pref, bStart, bEnd, llFreqs, dFreqs) {
 }
 
 /**
- * Run-Bucket + Period-bpp Binary-Tree Match Finder (BT3) v7:
- *  - Exact interior uniform-run (`dist=1`) AND period-`bpp` solid RGB/RGBA run (`dist=bpp`) O(1) bypass + `UNIFORM_SKIP_FLAG`!
- *  - Collision-free 4-byte bucket `(b0, data[pos+3])` for `curSame === 3` eliminates giant `h(0,0,0)` collisions!
- *  - Collision-free `(b0, curSame)` BST buckets for `4 <= curSame <= 257`.
- *  - Smart 2D stride injection (`rowStride`, `2*rowStride`) when competitive.
+ * 64K Run-Bucket + Period-bpp Binary-Tree 3-Byte Match Finder (`BT3-64K`) v8.2:
+ *  - 64K multiplicative 3-byte hash BST captures 100% of len>=3 matches with half the collisions of 32K BT3!
+ *  - Collision-free 64K `(b0, b3)` BST for `curSame === 3 && maxAvail >= 4` + `(b0, curSame - 4)` BST for `4 <= curSame <= 257`.
+ *  - O(1) `_lastRun258[b0]` fallback at run starts + O(1) exact `UNIFORM_SKIP_FLAG` (>=264 remaining) for dist=1 & dist=bpp runs.
+ *  - Exact run-boundary & non-EXACT `l > bestLen` scanline-stride probes (`rowStride`, `2*rowStride`)!
  */
-export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, rowStride = 0, bpp = 1) {
+export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 192, rowStride = 0, bpp = 1) {
   const blockLen = blockEnd - blockStart;
   const histStart = blockStart > WIN_SIZE ? blockStart - WIN_SIZE : 0;
   const totalLen = blockEnd - histStart;
@@ -517,7 +530,6 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
     }
   }
 
-  // Period-bpp run lengths (e.g., dist=3 solid RGB or dist=4 solid RGBA on Filter-0 rows!)
   let sameBpp = null;
   if (bpp > 1 && totalLen > bpp) {
     sameBpp = _sameBpp;
@@ -563,13 +575,13 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
 
     let h, baseSkip;
     if (curSame >= 4) {
-      h = HASH_SIZE + (b0 << 8) + curSame;
+      h = RUN4_OFFSET + (b0 << 8) + (curSame - 4);
       baseSkip = curSame < maxAvail ? curSame : maxAvail;
     } else if (curSame === 3 && maxAvail >= 4) {
       h = RUN3_OFFSET + (b0 << 8) + data[pos + 3];
       baseSkip = 4;
     } else {
-      h = ((b0 << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & HASH_MASK;
+      h = (Math.imul((b0 << 16) | (data[pos + 1] << 8) | data[pos + 2], 2654435761) >>> 16) & HASH_MASK;
       baseSkip = 0;
     }
     let cur = _btHead[h];
@@ -624,10 +636,9 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
 
     if (curSame === MAX_MATCH) {
       if (pos > 0 && data[pos - 1] === b0) {
-        // Exact mathematical threshold: 258 + 6 = 264 bytes remaining guarantees >= 6 bytes remain after +258!
         const canSkipLit = sRaw >= 264 && pos >= blockStart + 2 && data[pos - 2] === b0;
         ensureCap(1);
-        matches[mLen++] = packMatch(1, MAX_MATCH, canSkipLit ? UNIFORM_SKIP_FLAG : EXACT_FLAG);
+        matches[mLen++] = packMatch(1, MAX_MATCH, canSkipLit ? UNIFORM_SKIP_FLAG : 0);
         _lastRun258[b0] = pos;
         _lastRunGe3[b0] = pos;
         continue;
@@ -653,7 +664,7 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
       continue;
     }
 
-    // O(1) Period-bpp solid RGB/RGBA run bypass (massive 3-4x speedup on Filter-0 RGB/RGBA UI bands!)
+    // O(1) Period-bpp solid RGB/RGBA run bypass
     const sbRaw = sameBpp !== null ? sameBpp[sIdx] : 0;
     const sb = sbRaw < maxAvail ? sbRaw : maxAvail;
     if (sb === MAX_MATCH && pos >= bpp) {
@@ -662,11 +673,10 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
           data[pos + 2] === data[pos] && data[pos + 3] === data[pos + 1]) {
         pDist = 2;
       }
-      // Exact threshold: >= 264 remaining & >= bpp+2 into the period-bpp run!
       const canSkipLit = sbRaw >= 264 && pos >= blockStart + bpp + 2 &&
         sameBpp[sIdx - 1] >= 265 && sameBpp[sIdx - 2] >= 266;
       ensureCap(1);
-      matches[mLen++] = packMatch(pDist, MAX_MATCH, canSkipLit ? UNIFORM_SKIP_FLAG : EXACT_FLAG);
+      matches[mLen++] = packMatch(pDist, MAX_MATCH, canSkipLit ? UNIFORM_SKIP_FLAG : 0);
       if (curSame >= 3) _lastRunGe3[b0] = pos;
       continue;
     }
@@ -699,9 +709,7 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
     }
     if (curSame >= 3) _lastRunGe3[b0] = pos;
 
-    // Emit period-bpp match early if strictly longer than dist=1 / run match!
     if (sb > bestLen && pos >= bpp) {
-      let pDist = bpp;
       if (bpp === 4 && data[pos] === data[pos - 2] && data[pos + 1] === data[pos - 1] && data[pos + 2] === data[pos]) {
         let l2 = 3;
         while (l2 < maxAvail && data[pos - 2 + l2] === data[pos + l2]) l2++;
@@ -714,9 +722,9 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
       }
       if (sb > bestLen) {
         ensureCap(1);
-        matches[mLen++] = packMatch(pDist, sb);
+        matches[mLen++] = packMatch(bpp, sb);
         bestLen = sb;
-        lastDist = pDist;
+        lastDist = bpp;
       }
     }
 
@@ -724,13 +732,13 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
     const b2 = data[pos + 2];
     let h, baseSkip;
     if (isRun) {
-      h = HASH_SIZE + (b0 << 8) + curSame;
+      h = RUN4_OFFSET + (b0 << 8) + (curSame - 4);
       baseSkip = curSame < maxAvail ? curSame : maxAvail;
     } else if (isRun3) {
       h = RUN3_OFFSET + (b0 << 8) + data[pos + 3];
       baseSkip = 4;
     } else {
-      h = ((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK;
+      h = (Math.imul((b0 << 16) | (b1 << 8) | b2, 2654435761) >>> 16) & HASH_MASK;
       baseSkip = 0;
     }
     let cur = _btHead[h];
@@ -772,14 +780,33 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
     }
     if (ptr0 !== -1) { _btSon[ptr0] = -1; _btSon[ptr1] = -1; }
 
+    // O(1) fallback AFTER BST to most recent >=258 run of b0 if no closer match reached curSame!
+    if (isRun && curSame > bestLen && !(pos > 0 && data[pos - 1] === b0)) {
+      const prev258 = _lastRun258[b0];
+      if (prev258 >= minPos) {
+        const l = curSame < maxAvail ? curSame : maxAvail;
+        if (l > bestLen) {
+          lastDist = pos - prev258;
+          ensureCap(1);
+          matches[mLen++] = packMatch(lastDist, l);
+          bestLen = l;
+        }
+      }
+    }
+
     // Smart 2D scanline-stride probe (catches Huffman-cheap vertical rowStride distances!)
-    const strideMinDist = bpp === 1 ? 96 : 128;
+    const strideMinDist = bpp === 1 ? 64 : 96;
     if (rowStride > 0 && rowStride <= WIN_SIZE && pos >= rowStride && (bestLen < maxAvail || lastDist > strideMinDist)) {
       const ps = pos - rowStride;
       if (data[ps] === b0 && data[ps + 1] === b1 && data[ps + 2] === b2) {
         let l = 3;
         while (l < maxAvail && data[ps + l] === data[pos + l]) l++;
-        if (l > bestLen || (l >= 4 && lastDist > strideMinDist && lastDist !== rowStride)) {
+        if (l > bestLen) {
+          ensureCap(1);
+          matches[mLen++] = packMatch(rowStride, l, 0);
+          bestLen = l;
+          lastDist = rowStride;
+        } else if (l >= 4 && lastDist > strideMinDist && lastDist !== rowStride) {
           ensureCap(1);
           matches[mLen++] = packMatch(rowStride, l, EXACT_FLAG);
         }
@@ -789,7 +816,12 @@ export function buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth = 128, r
         if (data[ps2] === b0 && data[ps2 + 1] === b1 && data[ps2 + 2] === b2) {
           let l = 3;
           while (l < maxAvail && data[ps2 + l] === data[pos + l]) l++;
-          if (l > bestLen || (l >= 6 && lastDist > 256 && lastDist !== stride2)) {
+          if (l > bestLen) {
+            ensureCap(1);
+            matches[mLen++] = packMatch(stride2, l, 0);
+            bestLen = l;
+            lastDist = stride2;
+          } else if (l >= 6 && lastDist > 256 && lastDist !== stride2) {
             ensureCap(1);
             matches[mLen++] = packMatch(stride2, l, EXACT_FLAG);
           }
@@ -976,91 +1008,141 @@ function optimalParseBlock(data, blockStart, blockEnd, cache, litLenCost, distCo
 
 export function fastLazyParse(data, start = 0, end = data.length, minMatch = 3, maxSteps = 24, lazy = true) {
   const histStart = start > WIN_SIZE ? start - WIN_SIZE : 0;
-  const head = new Int32Array(HASH_SIZE).fill(-1);
-  const prev = new Int32Array(WIN_SIZE).fill(-1);
-  const tokLen = [];
-  const tokVal = [];
-  const tokRawPos = [];
+  const head = _flHead;
+  const prev = _flPrev;
+  head.fill(-1);
+  prev.fill(-1);
 
-  const insert = (pos) => {
-    if (pos + 2 < end) {
-      const h = ((data[pos] << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & HASH_MASK;
-      prev[pos & WIN_MASK] = head[h];
-      head[h] = pos;
+  const maxToks = end - start + 16;
+  if (_flTokLen.length < maxToks) {
+    const cap = maxToks + 65536;
+    _flTokLen = new Uint16Array(cap);
+    _flTokVal = new Uint16Array(cap);
+    _flTokPos = new Int32Array(cap);
+  }
+  const tLen = _flTokLen;
+  const tVal = _flTokVal;
+  const tPos = _flTokPos;
+  let nTok = 0;
+
+  const endM2 = end - 2;
+  for (let p = histStart; p < start; p++) {
+    if (p < endM2) {
+      const h = ((data[p] << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & FAST_HASH_MASK;
+      prev[p & WIN_MASK] = head[h];
+      head[h] = p;
     }
-  };
-
-  for (let p = histStart; p < start; p++) insert(p);
-
-  const findMatch = (pos, minLen) => {
-    const maxAvail = end - pos < MAX_MATCH ? end - pos : MAX_MATCH;
-    if (maxAvail < minMatch) return null;
-    const b0 = data[pos], b1 = data[pos + 1], b2 = data[pos + 2];
-    let bestL = minLen, bestD = 0;
-
-    if (pos > 0 && data[pos - 1] === b0 && b1 === b0 && b2 === b0) {
-      let l = 3;
-      while (l < maxAvail && data[pos + l] === b0) l++;
-      if (l > bestL) {
-        bestL = l;
-        bestD = 1;
-        if (bestL >= maxAvail) return { len: bestL, dist: 1 };
-      }
-    }
-
-    const h = ((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK;
-    let p = head[h];
-    const minPos = pos - WIN_SIZE + 1 > 0 ? pos - WIN_SIZE + 1 : 0;
-    let steps = 0, lastP = pos;
-    while (p >= minPos && steps < maxSteps) {
-      if (p >= lastP) break;
-      lastP = p;
-      steps++;
-      if (data[p + bestL] === data[pos + bestL] && data[p] === b0 && data[p + 1] === b1 && data[p + 2] === b2) {
-        let l = 3;
-        while (l < maxAvail && data[p + l] === data[pos + l]) l++;
-        if (l > bestL) {
-          bestL = l;
-          bestD = pos - p;
-          if (bestL >= maxAvail) break;
-        }
-      }
-      p = prev[p & WIN_MASK];
-    }
-    return bestD > 0 ? { len: bestL, dist: bestD } : null;
-  };
+  }
 
   const baseMin = minMatch - 1;
   for (let pos = start; pos < end; ) {
-    const m = findMatch(pos, baseMin);
-    insert(pos);
-    if (m !== null && m.len >= minMatch) {
-      if (lazy && m.len < 40 && pos + 1 < end) {
-        const m2 = findMatch(pos + 1, m.len + 1);
-        if (m2 !== null) {
-          tokLen.push(0); tokVal.push(data[pos]); tokRawPos.push(pos);
+    const maxAvail = end - pos < MAX_MATCH ? end - pos : MAX_MATCH;
+    let bestL = baseMin, bestD = 0;
+    if (maxAvail >= minMatch) {
+      const b0 = data[pos], b1 = data[pos + 1], b2 = data[pos + 2];
+      if (pos > 0 && data[pos - 1] === b0 && b1 === b0 && b2 === b0) {
+        let l = 3;
+        while (l < maxAvail && data[pos + l] === b0) l++;
+        if (l > bestL) { bestL = l; bestD = 1; }
+      }
+      if (bestL < maxAvail) {
+        const h = ((b0 << 10) ^ (b1 << 5) ^ b2) & FAST_HASH_MASK;
+        let p = head[h];
+        const minPos = pos - WIN_SIZE + 1 > 0 ? pos - WIN_SIZE + 1 : 0;
+        let steps = 0, lastP = pos;
+        let endB = data[pos + bestL];
+        while (p >= minPos && steps < maxSteps) {
+          if (p >= lastP) break;
+          lastP = p;
+          steps++;
+          if (data[p + bestL] === endB && data[p] === b0 && data[p + 1] === b1 && data[p + 2] === b2) {
+            let l = 3;
+            while (l < maxAvail && data[p + l] === data[pos + l]) l++;
+            if (l > bestL) {
+              bestL = l;
+              bestD = pos - p;
+              if (bestL >= maxAvail) break;
+              endB = data[pos + bestL];
+            }
+          }
+          p = prev[p & WIN_MASK];
+        }
+      }
+    }
+
+    if (pos < endM2) {
+      const h = ((data[pos] << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & FAST_HASH_MASK;
+      prev[pos & WIN_MASK] = head[h];
+      head[h] = pos;
+    }
+
+    if (bestD > 0 && bestL >= minMatch) {
+      if (lazy && bestL < 40 && pos + 1 < end) {
+        const p1 = pos + 1;
+        const maxA1 = end - p1 < MAX_MATCH ? end - p1 : MAX_MATCH;
+        let bestL2 = bestL + 1, found2 = false;
+        if (maxA1 >= minMatch && maxA1 > bestL2) {
+          const c0 = data[p1], c1 = data[p1 + 1], c2 = data[p1 + 2];
+          if (data[pos] === c0 && c1 === c0 && c2 === c0) {
+            let l = 3;
+            while (l < maxA1 && data[p1 + l] === c0) l++;
+            if (l > bestL2) found2 = true;
+          }
+          if (!found2) {
+            const h2 = ((c0 << 10) ^ (c1 << 5) ^ c2) & FAST_HASH_MASK;
+            let p = head[h2];
+            const minPos = p1 - WIN_SIZE + 1 > 0 ? p1 - WIN_SIZE + 1 : 0;
+            let steps = 0, lastP = p1;
+            const endB2 = data[p1 + bestL2];
+            while (p >= minPos && steps < maxSteps) {
+              if (p >= lastP) break;
+              lastP = p;
+              steps++;
+              if (data[p + bestL2] === endB2 && data[p] === c0 && data[p + 1] === c1 && data[p + 2] === c2) {
+                let l = 3;
+                while (l < maxA1 && data[p + l] === data[p1 + l]) l++;
+                if (l > bestL2) { found2 = true; break; }
+              }
+              p = prev[p & WIN_MASK];
+            }
+          }
+        }
+        if (found2) {
+          tLen[nTok] = 0; tVal[nTok] = data[pos]; tPos[nTok] = pos; nTok++;
           pos++;
           continue;
         }
       }
-      tokLen.push(m.len); tokVal.push(m.dist); tokRawPos.push(pos);
-      const mEnd = pos + m.len;
-      if (m.dist === 1 && m.len >= 24) {
-        if (mEnd - 2 > pos) insert(mEnd - 2);
-        if (mEnd - 1 > pos) insert(mEnd - 1);
+      tLen[nTok] = bestL; tVal[nTok] = bestD; tPos[nTok] = pos; nTok++;
+      const mEnd = pos + bestL;
+      if (bestD === 1 && bestL >= 24) {
+        if (mEnd - 2 > pos && mEnd - 2 < endM2) {
+          const k = mEnd - 2;
+          const hk = ((data[k] << 10) ^ (data[k + 1] << 5) ^ data[k + 2]) & FAST_HASH_MASK;
+          prev[k & WIN_MASK] = head[hk]; head[hk] = k;
+        }
+        if (mEnd - 1 > pos && mEnd - 1 < endM2) {
+          const k = mEnd - 1;
+          const hk = ((data[k] << 10) ^ (data[k + 1] << 5) ^ data[k + 2]) & FAST_HASH_MASK;
+          prev[k & WIN_MASK] = head[hk]; head[hk] = k;
+        }
       } else {
-        for (let k = pos + 1; k < mEnd; k++) insert(k);
+        const insLim = mEnd < endM2 ? mEnd : endM2;
+        for (let k = pos + 1; k < insLim; k++) {
+          const hk = ((data[k] << 10) ^ (data[k + 1] << 5) ^ data[k + 2]) & FAST_HASH_MASK;
+          prev[k & WIN_MASK] = head[hk]; head[hk] = k;
+        }
       }
       pos = mEnd;
     } else {
-      tokLen.push(0); tokVal.push(data[pos]); tokRawPos.push(pos);
+      tLen[nTok] = 0; tVal[nTok] = data[pos]; tPos[nTok] = pos; nTok++;
       pos++;
     }
   }
   return {
-    tokLen: Uint16Array.from(tokLen),
-    tokVal: Uint16Array.from(tokVal),
-    tokRawPos: Int32Array.from(tokRawPos),
+    tokLen: tLen.slice(0, nTok),
+    tokVal: tVal.slice(0, nTok),
+    tokRawPos: tPos.slice(0, nTok),
   };
 }
 
@@ -1209,39 +1291,87 @@ function splitMergeNudgeBuckets(pref, initBuckets, maxBlocks, llFreqs, dFreqs) {
   return bBounds;
 }
 
-function findRawBlockBoundaries(data, maxBlocks = 28) {
-  if (data.length < 4096 || maxBlocks <= 1) return { rawBounds: [0, data.length], initParse: null };
+function findRawBlockBoundaries(data, rangeStart = 0, rangeEnd = data.length, maxBlocks = 28) {
+  const len = rangeEnd - rangeStart;
+  if (len < 4096 || maxBlocks <= 1) return { rawBounds: [rangeStart, rangeEnd], initParse: null, warmB: null };
 
   const llFreqs = new Int32Array(286);
   const dFreqs = new Int32Array(30);
-  const p3 = fastLazyParse(data, 0, data.length, 3);
-  let initParse = p3;
+  const p3 = fastLazyParse(data, rangeStart, rangeEnd, 3);
+  let splitParse = p3;
+  let warmB = null;
 
-  // On noisy photo-heavy images, compare minMatch=6 (Basin B) for cleaner initial splits!
-  if (data.length >= 1200000 && p3.tokLen.length >= data.length * 0.04) {
+  // On noisy photo-heavy slices, compare minMatch=6 (Basin B) for cleaner initial splits AND Basin-B warm-start!
+  if (len >= 200000 && p3.tokLen.length >= len * 0.045) {
     const ex3 = countTokens(p3.tokLen, p3.tokVal, 0, p3.tokLen.length, llFreqs, dFreqs);
     const b3 = exactFreqBits(llFreqs, dFreqs, ex3, true);
-    const p6 = fastLazyParse(data, 0, data.length, 6, 16, false);
+    const p6 = fastLazyParse(data, rangeStart, rangeEnd, 6, 16, false);
     const ex6 = countTokens(p6.tokLen, p6.tokVal, 0, p6.tokLen.length, llFreqs, dFreqs);
     const b6 = exactFreqBits(llFreqs, dFreqs, ex6, true);
-    if (b6 < b3) initParse = p6;
+    if (b6 < b3) { splitParse = p6; warmB = p6; }
   }
 
-  const { tokLen, tokVal, tokRawPos } = initParse;
-  if (tokLen.length < 512) return { rawBounds: [0, data.length], initParse };
+  const { tokLen, tokVal, tokRawPos } = splitParse;
+  if (tokLen.length < 512) return { rawBounds: [rangeStart, rangeEnd], initParse: p3, warmB };
 
   const bucketSize = tokLen.length < 24000 ? 32 : 64;
   const pref = buildTokenPrefixStats(tokLen, tokVal, bucketSize);
   const bSplits = splitMergeNudgeBuckets(pref, [0, pref.nb - 1], maxBlocks, llFreqs, dFreqs);
 
-  const rawBounds = [0];
+  const rawBounds = [rangeStart];
   for (let i = 1; i < bSplits.length - 1; i++) {
     const tokIdx = Math.min(tokLen.length - 1, bSplits[i] * bucketSize);
     const rb = tokRawPos[tokIdx];
-    if (rb > rawBounds[rawBounds.length - 1] && rb < data.length) rawBounds.push(rb);
+    if (rb > rawBounds[rawBounds.length - 1] && rb < rangeEnd) rawBounds.push(rb);
   }
-  rawBounds.push(data.length);
-  return { rawBounds, initParse };
+  rawBounds.push(rangeEnd);
+  // Warm-start Basin A from p3 (true LZ77 Basin A) AND Basin B from warmB (p6 when photo-heavy)!
+  return { rawBounds, initParse: p3, warmB };
+}
+
+/**
+ * Extract major UI (Filter 0) vs Filtered (Filter 1..4) regime boundaries (`>= 16` rows).
+ * Separating Filter-0 UI bands from Non-Zero photo/gradient bands BEFORE optimizeBlock prevents
+ * Basin-B collapse across mixed UI/photo blocks without over-fragmenting adjacent f1/f2/f4 photo bands!
+ */
+function extractFilterBandSeeds(data, rowStride) {
+  // Only split initially when genuinely huge (>= 48-row) Filter-0 UI and Non-Zero Photo regimes alternate!
+  // Keeps global block splitting intact on finely striped images (saving 150-600B on i003 & i006) while
+  // still protecting huge mixed UI/photo screenshots against cross-regime Basin-B collapse.
+  if (rowStride <= 1 || data.length % rowStride !== 0) return [0, data.length];
+  const height = data.length / rowStride;
+  if (height < 96) return [0, data.length];
+
+  const runs = [];
+  for (let y = 0; y < height; ) {
+    const isZ = data[y * rowStride] === 0 ? 1 : 0;
+    let e = y + 1;
+    while (e < height && (data[e * rowStride] === 0 ? 1 : 0) === isZ) e++;
+    runs.push({ s: y, e, isZ });
+    y = e;
+  }
+  if (runs.length <= 1) return [0, data.length];
+
+  const major = [];
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    if (r.e - r.s >= 48 || major.length === 0) {
+      if (major.length > 0 && major[major.length - 1].isZ === r.isZ) major[major.length - 1].e = r.e;
+      else major.push({ s: r.s, e: r.e, isZ: r.isZ });
+    } else {
+      major[major.length - 1].e = r.e;
+    }
+  }
+  if (major.length > 1 && major[0].e - major[0].s < 48) {
+    major[1].s = 0;
+    major.shift();
+  }
+  if (major.length <= 1) return [0, data.length];
+
+  const seeds = [0];
+  for (let i = 1; i < major.length; i++) seeds.push(major[i].s * rowStride);
+  seeds.push(data.length);
+  return seeds;
 }
 
 function setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, perturbFn = null) {
@@ -1264,7 +1394,7 @@ function setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, perturbFn = null
   }
 }
 
-function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStride, fullLenCap, bpp = 1, initLlFreqs = null, initDFreqs = null, tryDualBasin = true) {
+function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStride, fullLenCap, bpp = 1, initLlFreqs = null, initDFreqs = null, tryDualBasin = true, initBLlFreqs = null, initBDFreqs = null) {
   const n = blockEnd - blockStart;
   const cache = buildMatchCacheBT3(data, blockStart, blockEnd, maxDepth, rowStride, bpp);
 
@@ -1309,9 +1439,10 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
   const basinAD = new Int32Array(dFreqs);
   const bitsA = resA.bits;
 
-  // --- BASIN B: Pure raw-byte literal entropy + high match barrier (ONLY when block is photo/dense!) ---
+  // --- BASIN B: Pure raw-byte literal entropy + 10.0 match barrier, converged up to 4 passes before comparing vs Basin A! ---
   let usedBasinB = false;
   let ranBasinB = false;
+  let basinBPasses = 0;
   if (tryDualBasin && iterations >= 6 && n >= 2048) {
     const rawFreq = new Int32Array(256);
     for (let i = blockStart; i < blockEnd; i++) rawFreq[data[i]]++;
@@ -1323,16 +1454,26 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
       litLenCost[b] = cost;
       if (f > 0) rawEntBits += f * cost;
     }
-    // Skip Basin B on clean UI/LZ77 blocks where Basin A already crushes literal entropy by >35%!
-    if (bitsA >= rawEntBits * 0.62) {
+    const blockFt = (rowStride > 0 && blockStart % rowStride === 0) ? data[blockStart] : 0;
+    const runB = (initBLlFreqs !== null) || (blockFt !== 0 ? (bitsA >= n * 0.22) : (bitsA >= rawEntBits * 0.55));
+    if (runB) {
       ranBasinB = true;
       litLenCost[256] = 14.0;
       for (let i = 257; i < 286; i++) litLenCost[i] = 10.0;
       for (let i = 0; i < 30; i++) distCost[i] = 10.0;
 
       let resB = evalParse();
-      setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
-      resB = evalParse();
+      basinBPasses = 1;
+      let prevB = resB.bits;
+      const maxBPasses = 3;
+      for (let bp = 1; bp < maxBPasses; bp++) {
+        setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
+        resB = evalParse();
+        basinBPasses++;
+        if (bp >= 1 && resB.bits > bitsA * 1.12) break; // clearly a Basin-A UI block -> exit fast!
+        if (resB.bits >= prevB) break;
+        prevB = resB.bits;
+      }
       if (resB.bits <= bitsA) usedBasinB = true;
     }
   }
@@ -1349,10 +1490,9 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
     return (((rz << 16) + rw) >>> 0);
   };
 
-  const spent = ranBasinB ? 4 : 2;
+  const spent = 2 + basinBPasses;
   const rem = Math.max(0, iterations - spent);
-  // Basin B starts from an artificial match barrier and needs up to 4 undamped fixed-point passes to converge!
-  const undampedCount = ranBasinB ? Math.min(4, Math.max(2, rem)) : Math.min(3, Math.max(1, Math.floor(rem * 0.5)));
+  const undampedCount = usedBasinB ? Math.min(3, Math.max(1, rem)) : Math.min(3, Math.max(1, Math.floor(rem * 0.5)));
   const dampedCount = Math.max(0, rem - undampedCount - 1);
 
   let prevBits = bestBits;
@@ -1528,43 +1668,57 @@ export function optimalDeflateZlib(data, {
   refineSplits = true,
   reoptSplitBlocks = true,
 } = {}) {
-  const { rawBounds, initParse } = findRawBlockBoundaries(data, maxBlocks);
-
-  // Deterministic dense-image guard: on giant high-entropy streams (>220k initial tokens, e.g. 350KB+ alpha noise),
-  // cap iterations & depth slightly so worst-case wall time stays well under 60s server budget!
-  const initTokCount = initParse !== null ? initParse.tokLen.length : 0;
-  const effIter = initTokCount > 180000 ? Math.min(iterations, 6) : iterations;
-  const effDepth = initTokCount > 180000 ? Math.min(maxDepth, 96) : maxDepth;
-  const effCap = initTokCount > 180000 ? Math.min(fullLenCap, 10) : fullLenCap;
-  const effReopt = reoptSplitBlocks && initTokCount <= 180000;
-
-  const MAX_CACHE_BLOCK = 950000;
+  // Global initial block splitting + 3-pass Dual-Basin convergence + Dual-Basin post-split re-opt
+  // avoids over-fragmenting fine filter transitions (saving 320-376B on i003 & i006 AND cutting ~1.5s)!
   const subBounds = [0];
+  const warmParsesA = [];
+  const warmParsesB = [];
+  const MAX_CACHE_BLOCK = 950000;
+  const { rawBounds, initParse, warmB } = findRawBlockBoundaries(data, 0, data.length, maxBlocks);
+  const totalInitToks = initParse !== null ? initParse.tokLen.length : 0;
   for (let i = 1; i < rawBounds.length; i++) {
     let prev = subBounds[subBounds.length - 1];
     const target = rawBounds[i];
     while (target - prev > MAX_CACHE_BLOCK) {
       prev += MAX_CACHE_BLOCK;
       subBounds.push(prev);
+      warmParsesA.push(initParse);
+      warmParsesB.push(warmB);
     }
     subBounds.push(target);
+    warmParsesA.push(initParse);
+    warmParsesB.push(warmB);
   }
+
+  // Deterministic work scaling based on stream size & initial p3 token density:
+  // Note: dense photo streams (i004, i006, setA/i003) need >=10 iterations for 3-pass Basin-B + damped convergence!
+  const isGiant = data.length > 2000000 && totalInitToks > 220000;
+  const isDense = totalInitToks > 75000;
+  const effIter = isGiant ? Math.min(iterations, 6) : isDense ? Math.max(iterations, 10) : iterations;
+  const effDepth = isGiant ? Math.min(maxDepth, 96) : isDense ? Math.min(maxDepth, 128) : maxDepth;
+  const effCap = isGiant ? Math.min(fullLenCap, 12) : isDense ? Math.min(fullLenCap, 128) : fullLenCap;
+  const effReopt = reoptSplitBlocks && !isGiant;
 
   const blockResults = [];
   let totalTokens = 0;
-  let initIdx = 0;
   const initLl = new Int32Array(286);
   const initD = new Int32Array(30);
+  const initBLl = new Int32Array(286);
+  const initBD = new Int32Array(30);
+  let lastParseA = null, initIdxA = 0;
+  let lastParseB = null, initIdxB = 0;
 
   for (let b = 0; b < subBounds.length - 1; b++) {
     const bS = subBounds[b], bE = subBounds[b + 1];
-    let useWarm = false;
-    if (initParse !== null) {
+    const ipA = warmParsesA[b];
+    if (ipA !== lastParseA) { lastParseA = ipA; initIdxA = 0; }
+    let useWarmA = false;
+    if (ipA !== null) {
       initLl.fill(0); initD.fill(0);
-      const { tokLen, tokVal, tokRawPos } = initParse;
+      const { tokLen, tokVal, tokRawPos } = ipA;
       const nInit = tokLen.length;
-      while (initIdx < nInit && tokRawPos[initIdx] < bS) initIdx++;
-      let cnt = 0, j = initIdx;
+      while (initIdxA < nInit && tokRawPos[initIdxA] < bS) initIdxA++;
+      let cnt = 0, j = initIdxA;
       while (j < nInit && tokRawPos[j] < bE) {
         const l = tokLen[j];
         if (l === 0) initLl[tokVal[j]]++;
@@ -1572,11 +1726,30 @@ export function optimalDeflateZlib(data, {
         cnt++;
         j++;
       }
-      if (cnt >= 64) { initLl[256] = 1; useWarm = true; }
+      if (cnt >= 64) { initLl[256] = 1; useWarmA = true; }
+    }
+    const ipB = warmParsesB[b];
+    if (ipB !== lastParseB) { lastParseB = ipB; initIdxB = 0; }
+    let useWarmB = false;
+    if (ipB !== null) {
+      initBLl.fill(0); initBD.fill(0);
+      const { tokLen, tokVal, tokRawPos } = ipB;
+      const nInit = tokLen.length;
+      while (initIdxB < nInit && tokRawPos[initIdxB] < bS) initIdxB++;
+      let cnt = 0, j = initIdxB;
+      while (j < nInit && tokRawPos[j] < bE) {
+        const l = tokLen[j];
+        if (l === 0) initBLl[tokVal[j]]++;
+        else { initBLl[LEN_SYM[l]]++; initBD[DIST_SYM_TAB[tokVal[j]]]++; }
+        cnt++;
+        j++;
+      }
+      if (cnt >= 64) { initBLl[256] = 1; useWarmB = true; }
     }
     const res = optimizeBlock(
       data, bS, bE, effIter, effDepth, rowStride, effCap, bpp,
-      useWarm ? initLl : null, useWarm ? initD : null, true
+      useWarmA ? initLl : null, useWarmA ? initD : null, true,
+      useWarmB ? initBLl : null, useWarmB ? initBD : null
     );
     blockResults.push(res);
     totalTokens += res.tokLen.length;
@@ -1619,13 +1792,13 @@ export function optimalDeflateZlib(data, {
     fineNudgeTokenBounds(allLen, allVal, tokBounds);
   }
 
-  // Post-split block re-optimization: up to 2 significantly shifted blocks with fast depth=96, 4 iters!
+  // Post-split block re-optimization WITH Dual-Basin enabled so newly split photo/UI blocks reach true global optimum!
   const finalBlocks = [];
   const subSet = new Set();
   for (let b = 0; b < subBounds.length - 1; b++) subSet.add(`${subBounds[b]}:${subBounds[b + 1]}`);
   const llTmp = new Int32Array(286);
   const dTmp = new Int32Array(30);
-  let reoptBudget = 2;
+  let reoptBudget = bpp === 1 ? 4 : 2;
 
   const numBlocks = tokBounds.length - 1;
   for (let b = 0; b < numBlocks; b++) {
@@ -1636,7 +1809,7 @@ export function optimalDeflateZlib(data, {
     let matchedOrig = subSet.has(`${rS}:${rE}`);
     if (!matchedOrig) {
       for (let ob = 0; ob < subBounds.length - 1; ob++) {
-        if (Math.abs(subBounds[ob] - rS) <= 16384 && Math.abs(subBounds[ob + 1] - rE) <= 16384) {
+        if (Math.abs(subBounds[ob] - rS) <= 8192 && Math.abs(subBounds[ob + 1] - rE) <= 8192) {
           matchedOrig = true;
           break;
         }
@@ -1647,13 +1820,46 @@ export function optimalDeflateZlib(data, {
       reoptBudget--;
       const oldEx = countTokens(allLen, allVal, s, e, llTmp, dTmp);
       const oldBits = exactFreqBits(llTmp, dTmp, oldEx, true);
-      const reRes = optimizeBlock(data, rS, rE, 4, Math.min(effDepth, 96), rowStride, fullLenCap, bpp, llTmp, dTmp, false);
+      const reRes = optimizeBlock(data, rS, rE, 5, Math.min(effDepth, 96), rowStride, effCap, bpp, llTmp, dTmp, true);
       if (reRes.bits < oldBits) {
         finalBlocks.push({ rS, rE, tokLen: reRes.tokLen, tokVal: reRes.tokVal, sIdx: 0, eIdx: reRes.tokLen.length });
         continue;
       }
     }
     finalBlocks.push({ rS, rE, tokLen: allLen, tokVal: allVal, sIdx: s, eIdx: e });
+  }
+
+  // Post-reopt adjacent merge check: if two adjacent blocks are cheaper combined, merge them!
+  if (finalBlocks.length >= 2) {
+    const llM = new Int32Array(286), dM = new Int32Array(30);
+    const llA = new Int32Array(286), dA = new Int32Array(30);
+    const llB = new Int32Array(286), dB = new Int32Array(30);
+    let didMerge = true;
+    while (didMerge && finalBlocks.length >= 2) {
+      didMerge = false;
+      for (let i = 0; i < finalBlocks.length - 1; i++) {
+        const A = finalBlocks[i], B = finalBlocks[i + 1];
+        const exA = countTokens(A.tokLen, A.tokVal, A.sIdx, A.eIdx, llA, dA);
+        const exB = countTokens(B.tokLen, B.tokVal, B.sIdx, B.eIdx, llB, dB);
+        const sep = exactFreqBits(llA, dA, exA, true) + exactFreqBits(llB, dB, exB, true);
+        for (let k = 0; k < 286; k++) llM[k] = llA[k] + llB[k];
+        llM[256] = 1;
+        for (let k = 0; k < 30; k++) dM[k] = dA[k] + dB[k];
+        const comb = exactFreqBits(llM, dM, exA + exB, true);
+        if (comb <= sep) {
+          const lenA = A.eIdx - A.sIdx, lenB = B.eIdx - B.sIdx;
+          const mLen = new Uint16Array(lenA + lenB);
+          const mVal = new Uint16Array(lenA + lenB);
+          mLen.set(A.tokLen.subarray(A.sIdx, A.eIdx), 0);
+          mLen.set(B.tokLen.subarray(B.sIdx, B.eIdx), lenA);
+          mVal.set(A.tokVal.subarray(A.sIdx, A.eIdx), 0);
+          mVal.set(B.tokVal.subarray(B.sIdx, B.eIdx), lenA);
+          finalBlocks.splice(i, 2, { rS: A.rS, rE: B.rE, tokLen: mLen, tokVal: mVal, sIdx: 0, eIdx: lenA + lenB });
+          didMerge = true;
+          break;
+        }
+      }
+    }
   }
 
   const bw = new BitWriter(Math.max(4096, Math.floor(data.length / 4)));

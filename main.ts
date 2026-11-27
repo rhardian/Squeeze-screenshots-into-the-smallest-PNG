@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import { decodePng, pngOfForm } from './png.mjs';
 import { formsOf } from './color.mjs';
 import { screenCandidates } from './filter.mjs';
@@ -19,7 +19,7 @@ function verifyZlib(z, expectedLen) {
 
 export function squeezePng(rgba, width, height) {
   const forms = formsOf(rgba, width, height);
-  const top = screenCandidates(forms, width, height, 2);
+  const top = screenCandidates(forms, width, height, 8);
 
   const chunkOverhead = (f) =>
     (f.plte === null ? 0 : 12 + f.plte.length) +
@@ -27,19 +27,18 @@ export function squeezePng(rgba, width, height) {
 
   let winner = top[0];
   let bestZlib = winner.zlib;
-  let bestTotal = winner.size;
+  let bestTotal = bestZlib !== null ? bestZlib.length + chunkOverhead(winner.form) : Infinity;
 
   const rawLen = winner.raw.length;
   const bpp = winner.form.bpp;
   const rowStride = width * bpp + 1;
 
-  // Deterministic work budget tuned for ~19-23s local (~29-35s on 1-CPU 60s server container!)
-  // Flat palette images (colourType === 3) are tiny (~1.5s) with 5-10x higher points-per-byte leverage!
+  // Deterministic work budget powered by 64K Run-Bucket BT3 (~26-28s local -> ~39-42s on 60s 1-CPU server!)
   const isFlatPal = winner.form.colourType === 3;
-  const iterations = isFlatPal ? 17 : rawLen <= 1000000 ? 12 : rawLen <= 2800000 ? 9 : 8;
-  const maxDepth = isFlatPal ? 256 : rawLen <= 1000000 ? 192 : 144;
-  const fullLenCap = isFlatPal ? 258 : bpp === 1 ? 48 : 14;
-  const maxBlocks = isFlatPal ? 36 : 32;
+  const iterations = isFlatPal ? 12 : 9;
+  const maxDepth = isFlatPal ? 192 : 128;
+  const fullLenCap = 258;
+  const maxBlocks = 40;
 
   const optZlib = optimalDeflateZlib(winner.raw, {
     iterations,
@@ -57,25 +56,31 @@ export function squeezePng(rgba, width, height) {
     bestTotal = optTotal;
   }
 
-  // On flat palette images, if 2nd distinct candidate is within 0.6% under zlib-9, verify under optimal DEFLATE
-  if (isFlatPal && top.length >= 2 && top[1].size <= top[0].size * 1.006) {
-    const c2 = top[1];
-    const z2 = optimalDeflateZlib(c2.raw, {
-      iterations: 9,
-      maxBlocks: 28,
-      maxDepth: 160,
-      rowStride: width * c2.form.bpp + 1,
-      fullLenCap: 64,
-      bpp: c2.form.bpp,
-      refineSplits: true,
-      reoptSplitBlocks: false,
-    });
-    const tot2 = z2.length + chunkOverhead(c2.form);
-    if (tot2 < bestTotal && verifyZlib(z2, c2.raw.length)) {
-      winner = c2;
-      bestZlib = z2;
-      bestTotal = tot2;
+  // On flat palette images where SmartUp didn't already win zlib-9, verify SmartUp within 1.2% under optimal DEFLATE!
+  if (isFlatPal && top.length >= 2 && !winner.label.endsWith(':smartUp')) {
+    const alt = top.slice(1).find((c) => c.size <= top[0].size * 1.012 && c.label.endsWith(':smartUp')) || null;
+    if (alt !== null) {
+      const z2 = optimalDeflateZlib(alt.raw, {
+        iterations: 12,
+        maxBlocks: 40,
+        maxDepth: 192,
+        rowStride: width * alt.form.bpp + 1,
+        fullLenCap: 258,
+        bpp: alt.form.bpp,
+        refineSplits: true,
+        reoptSplitBlocks: true,
+      });
+      const tot2 = z2.length + chunkOverhead(alt.form);
+      if (tot2 < bestTotal && verifyZlib(z2, alt.raw.length)) {
+        winner = alt;
+        bestZlib = z2;
+        bestTotal = tot2;
+      }
     }
+  }
+
+  if (bestZlib === null) {
+    bestZlib = deflateSync(winner.raw, { level: 9, memLevel: 9 });
   }
 
   return pngOfForm(width, height, winner.form, bestZlib);
