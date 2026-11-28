@@ -71,27 +71,46 @@ export function squeezePng(rgba, width, height) {
     return { z, form: outForm };
   };
 
+  // On flat palette images, Dual-Plan 16-Row Recombination (:rec16, exact f0 vs SmartUp per 16-row strip)
+  // dominates pure :f0 while preserving 100% exact post-parse palette optimization (never override multi-filter vit/snap winners!).
+  if (winner.form.colourType === 3 && top.length >= 2) {
+    if (winner.label.endsWith(':f0')) {
+      const alt = top.slice(1).find((c) => c.size <= top[0].size * 1.009 && c.label.endsWith(':rec16'))
+        || top.slice(1).find((c) => c.size <= top[0].size * 1.009 && c.label.endsWith(':smartUp'))
+        || null;
+      if (alt !== null) {
+        winner = alt;
+        winnerForm = alt.form;
+        bestZlib = alt.zlib;
+        bestTotal = bestZlib !== null ? bestZlib.length + chunkOverhead(winnerForm) : Infinity;
+      }
+    }
+    // Prefer index-2 pinned pal-adj2:rec16 when within 0.40% of winning :rec16 at z9 (saves -10..30B on dense SmartUp palettes like i005!)
+    if (winner.label.endsWith(':rec16') && winner.label !== 'pal-adj2:rec16') {
+      const pin2 = top.find((c) => c.label === 'pal-adj2:rec16' && c.size <= winner.size * 1.004) || null;
+      if (pin2 !== null) {
+        winner = pin2;
+        winnerForm = pin2.form;
+        bestZlib = pin2.zlib;
+        bestTotal = bestZlib !== null ? bestZlib.length + chunkOverhead(winnerForm) : Infinity;
+      }
+    } else if (winner.label.endsWith(':smartUp') && winner.label !== 'pal-adj2:smartUp') {
+      const adj2 = top.find((c) => (c.label === 'pal-adj2:rec16' || c.label === 'pal-adj2:smartUp') && c.size <= winner.size * 1.008) || null;
+      if (adj2 !== null) {
+        winner = adj2;
+        winnerForm = adj2.form;
+        bestZlib = adj2.zlib;
+        bestTotal = bestZlib !== null ? bestZlib.length + chunkOverhead(winnerForm) : Infinity;
+      }
+    }
+  }
+
   const r0 = runOpt(winner);
   const optTotal = r0.z.length + chunkOverhead(r0.form);
   if (optTotal < bestTotal && verifyZlib(r0.z, winner.raw.length)) {
     bestZlib = r0.z;
     winnerForm = r0.form;
     bestTotal = optTotal;
-  }
-
-  // On flat palette images where SmartUp didn't already win zlib-9, verify SmartUp within 1.2% under optimal DEFLATE!
-  if (winner.form.colourType === 3 && top.length >= 2 && !winner.label.endsWith(':smartUp')) {
-    const alt = top.slice(1).find((c) => c.size <= top[0].size * 1.012 && c.label.endsWith(':smartUp')) || null;
-    if (alt !== null) {
-      const r2 = runOpt(alt);
-      const tot2 = r2.z.length + chunkOverhead(r2.form);
-      if (tot2 < bestTotal && verifyZlib(r2.z, alt.raw.length)) {
-        winner = alt;
-        winnerForm = r2.form;
-        bestZlib = r2.z;
-        bestTotal = tot2;
-      }
-    }
   }
 
   if (bestZlib === null) {

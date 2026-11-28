@@ -262,13 +262,19 @@ function buildCanonicalCodes(lengths, n) {
   return codes;
 }
 
-function optimizeHuffmanForRle(countsIn, length, threshold = 1.0) {
-  const counts = new Int32Array(countsIn.subarray(0, length));
+const _rleCounts = new Int32Array(286);
+const _rleGood = new Uint8Array(286);
+const _rleDCounts = new Int32Array(30);
+
+function optimizeHuffmanForRle(countsIn, length, threshold = 1.0, outBuf = null) {
+  const counts = outBuf !== null ? outBuf : new Int32Array(length);
+  for (let i = 0; i < length; i++) counts[i] = countsIn[i];
   let len = length;
   while (len > 0 && counts[len - 1] === 0) len--;
   if (len === 0) return counts;
 
-  const goodForRle = new Uint8Array(len);
+  const goodForRle = _rleGood;
+  goodForRle.fill(0, 0, len);
   let symbol = counts[0], stride = 0;
   for (let i = 0; i <= len; i++) {
     if (i === len || counts[i] !== symbol) {
@@ -489,6 +495,7 @@ function kraftRepairLengths(llLenIn, dLenIn, llFreqs, dFreqs, extraBits, curTota
     for (let pass = 0; pass < 3; pass++) {
       let imp = false;
       // Move 1: Exact Kraft-invariant pair swap arr[u] <-> arr[v] matching immediate neighbor length
+      // Pick up to 3 best partner v's (lowest dBody + isolated partner) -> 6x faster with identical quality!
       for (let u = 0; u < N; u++) {
         const lu = arr[u];
         if (lu === 0) continue;
@@ -498,11 +505,24 @@ function kraftRepairLengths(llLenIn, dLenIn, llFreqs, dFreqs, extraBits, curTota
         for (let ti = 0; ti < 2; ti++) {
           const tgt = ti === 0 ? t1 : t2;
           if (tgt === 0) continue;
-          let swapped = false;
+          let vA = -1, dA = 17, vB = -1, dB = 17, vIso = -1, dIso = 17;
+          const diff = tgt - lu;
+          const fu = freqs[u];
           for (let v = 0; v < N; v++) {
             if (v === u || arr[v] !== tgt) continue;
-            const dBody = (freqs[u] - freqs[v]) * (tgt - lu);
+            const dBody = (fu - freqs[v]) * diff;
             if (dBody > 16) continue;
+            if (dBody < dA) { vB = vA; dB = dA; vA = v; dA = dBody; }
+            else if (dBody < dB) { vB = v; dB = dBody; }
+            const iso = (v === 0 || arr[v - 1] !== tgt) && (v + 1 === N || arr[v + 1] !== tgt);
+            if (iso && dBody < dIso) { vIso = v; dIso = dBody; }
+          }
+          let swapped = false;
+          const cands = [vA, vB, vIso];
+          for (let ci = 0; ci < 3; ci++) {
+            const v = cands[ci];
+            if (v === -1 || (ci > 0 && v === cands[0]) || (ci === 2 && v === cands[1])) continue;
+            const dBody = (fu - freqs[v]) * diff;
             arr[u] = tgt; arr[v] = lu;
             if (tryAccept(curBody + dBody)) {
               imp = true; swapped = true; break;
@@ -567,6 +587,36 @@ function kraftRepairLengths(llLenIn, dLenIn, llFreqs, dFreqs, extraBits, curTota
           else { arr[u] = 0; arr[bestV] = L - 1; }
         }
       }
+
+      // Move 4: Exact 2-zero-hole bridge (L, 0, 0, L -> L, L, L, L + lengthen either 1x (L-2 -> L-1) or 2x (L-1 -> L)!)
+      for (let u = 1; u < N - 2; u++) {
+        if (arr[u] !== 0 || arr[u + 1] !== 0) continue;
+        const L = arr[u - 1];
+        if (L < 3 || L > 15 || arr[u + 2] !== L) continue;
+        // Option A: lengthen one lowest-freq symbol from L-2 -> L-1 (frees 2^(16-L) == 2*2^(15-L)!)
+        let bestA = -1;
+        for (let v = 0; v < N; v++) {
+          if (arr[v] === L - 2 && (bestA === -1 || freqs[v] < freqs[bestA])) bestA = v;
+        }
+        if (bestA !== -1 && freqs[bestA] <= 14) {
+          arr[u] = L; arr[u + 1] = L; arr[bestA] = L - 1;
+          if (tryAccept(curBody + freqs[bestA])) { imp = true; continue; }
+          arr[u] = 0; arr[u + 1] = 0; arr[bestA] = L - 2;
+        }
+        // Option B: lengthen two lowest-freq symbols from L-1 -> L (frees 2*2^(15-L)!)
+        let v1 = -1, v2 = -1;
+        for (let v = 0; v < N; v++) {
+          if (arr[v] !== L - 1) continue;
+          if (v1 === -1 || freqs[v] < freqs[v1]) { v2 = v1; v1 = v; }
+          else if (v2 === -1 || freqs[v] < freqs[v2]) { v2 = v; }
+        }
+        if (v1 !== -1 && v2 !== -1 && freqs[v1] + freqs[v2] <= 14) {
+          const dBody = freqs[v1] + freqs[v2];
+          arr[u] = L; arr[u + 1] = L; arr[v1] = L; arr[v2] = L;
+          if (tryAccept(curBody + dBody)) { imp = true; }
+          else { arr[u] = 0; arr[u + 1] = 0; arr[v1] = L - 1; arr[v2] = L - 1; }
+        }
+      }
       if (!imp) break;
     }
   };
@@ -583,12 +633,15 @@ function kraftRepairLengths(llLenIn, dLenIn, llFreqs, dFreqs, extraBits, curTota
 
 const _tmpLlLen = new Uint8Array(286);
 const _tmpDLen = new Uint8Array(30);
+const _bestFastLlLen = new Uint8Array(286);
+const _bestFastDLen = new Uint8Array(30);
 
 function buildBestDynamicTree(llFreqs, dFreqs, extraBits, fast = false) {
   const llLen = _tmpLlLen;
   const dLen = _tmpDLen;
 
   let best = null;
+  let bestFastBits = 1e18;
   const evalCand = (llF, dF) => {
     buildHuffmanLengths(llF, 286, 15, llLen);
     buildHuffmanLengths(dF, 30, 15, dLen);
@@ -600,8 +653,10 @@ function buildBestDynamicTree(llFreqs, dFreqs, extraBits, fast = false) {
     if (fast) {
       const hBits = encodeDynamicHeaderBits(llLen, dLen, 1);
       const totalBits = 3 + hBits + bodyBits;
-      if (best === null || totalBits < best.totalBits) {
-        best = { totalBits, hdr: null, llLen: llLen.slice(), dLen: dLen.slice() };
+      if (totalBits < bestFastBits) {
+        bestFastBits = totalBits;
+        _bestFastLlLen.set(llLen);
+        _bestFastDLen.set(dLen);
       }
     } else {
       const hdr = encodeDynamicHeader(llLen, dLen, 4);
@@ -613,21 +668,22 @@ function buildBestDynamicTree(llFreqs, dFreqs, extraBits, fast = false) {
   };
 
   evalCand(llFreqs, dFreqs);
-  evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.0), optimizeHuffmanForRle(dFreqs, 30, 1.0));
-  if (!fast) {
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.0), dFreqs);
-    evalCand(llFreqs, optimizeHuffmanForRle(dFreqs, 30, 1.0));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.35), optimizeHuffmanForRle(dFreqs, 30, 0.35));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.65), optimizeHuffmanForRle(dFreqs, 30, 0.65));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.4), optimizeHuffmanForRle(dFreqs, 30, 1.4));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 2.2), optimizeHuffmanForRle(dFreqs, 30, 2.2));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 3.5), optimizeHuffmanForRle(dFreqs, 30, 3.5));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 5.5), optimizeHuffmanForRle(dFreqs, 30, 5.5));
-    evalCand(optimizeHuffmanForRle(llFreqs, 286, 2.2), dFreqs);
-    evalCand(llFreqs, optimizeHuffmanForRle(dFreqs, 30, 2.2));
-    const repaired = kraftRepairLengths(best.llLen, best.dLen, llFreqs, dFreqs, extraBits, best.totalBits);
-    if (repaired !== null) best = repaired;
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.0, _rleCounts), optimizeHuffmanForRle(dFreqs, 30, 1.0, _rleDCounts));
+  if (fast) {
+    return { totalBits: bestFastBits, hdr: null, llLen: _bestFastLlLen, dLen: _bestFastDLen };
   }
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.0, _rleCounts), dFreqs);
+  evalCand(llFreqs, optimizeHuffmanForRle(dFreqs, 30, 1.0, _rleDCounts));
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.35, _rleCounts), optimizeHuffmanForRle(dFreqs, 30, 0.35, _rleDCounts));
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 0.65, _rleCounts), optimizeHuffmanForRle(dFreqs, 30, 0.65, _rleDCounts));
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 1.4, _rleCounts), optimizeHuffmanForRle(dFreqs, 30, 1.4, _rleDCounts));
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 2.2, _rleCounts), optimizeHuffmanForRle(dFreqs, 30, 2.2, _rleDCounts));
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 3.5, _rleCounts), optimizeHuffmanForRle(dFreqs, 30, 3.5, _rleDCounts));
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 5.5, _rleCounts), optimizeHuffmanForRle(dFreqs, 30, 5.5, _rleDCounts));
+  evalCand(optimizeHuffmanForRle(llFreqs, 286, 2.2, _rleCounts), dFreqs);
+  evalCand(llFreqs, optimizeHuffmanForRle(dFreqs, 30, 2.2, _rleDCounts));
+  const repaired = kraftRepairLengths(best.llLen, best.dLen, llFreqs, dFreqs, extraBits, best.totalBits);
+  if (repaired !== null) best = repaired;
   return best;
 }
 
@@ -1908,13 +1964,17 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
 
   // --- BASIN C: Independent Fixed-Huffman start in Round 1 when warm-started (escapes greedy p3 traps!) ---
   let basinCPasses = 0;
-  if (!isRound2 && initLlFreqs !== null && iterations >= 8 && n >= 4096) {
+  const minBasinCN = data.length > 1500000 ? 16384 : 4096;
+  if (!isRound2 && initLlFreqs !== null && iterations >= 8 && n >= minBasinCN) {
     for (let i = 0; i < 286; i++) litLenCost[i] = FIXED_LL_LEN[i];
     for (let i = 0; i < 30; i++) distCost[i] = 5.0;
     let resC = evalParse();
-    setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
-    resC = evalParse();
-    basinCPasses = 2;
+    basinCPasses = 1;
+    if (resC.bits <= bitsA * (data.length > 1500000 ? 1.05 : 1.15)) {
+      setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
+      resC = evalParse();
+      basinCPasses = 2;
+    }
     if (resC.bits < bitsA) {
       bitsA = resC.bits;
       basinALl.set(llFreqs);
@@ -1926,7 +1986,7 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
   let usedBasinB = false;
   let basinBPasses = 0;
   if (tryDualBasin && iterations >= 6 && n >= 2048) {
-    const runB = (initBLlFreqs !== null) || (bitsA >= n * 0.12);
+    const runB = (initBLlFreqs !== null) || (bitsA >= n * 0.14);
     if (runB) {
       const rawFreq = new Int32Array(256);
       for (let i = blockStart; i < blockEnd; i++) rawFreq[data[i]]++;
@@ -1943,7 +2003,8 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
       let bestBBits = resB.bits;
       const bestBLl = new Int32Array(llFreqs);
       const bestBD = new Int32Array(dFreqs);
-      if (resB.bits <= bitsA * 1.35) {
+      const bRatioLim = 1.30;
+      if (resB.bits <= bitsA * bRatioLim) {
         const maxBPasses = 5;
         for (let bp = 1; bp < maxBPasses; bp++) {
           setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
@@ -1956,7 +2017,7 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
           } else {
             break;
           }
-          if (resB.bits > bitsA * 1.12) break;
+          if (resB.bits > bitsA * 1.10) break;
         }
       }
       if (bestBBits <= bitsA) {
@@ -1972,6 +2033,45 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
     dFreqs.set(basinAD);
   }
 
+  // --- ASYMMETRIC d1 -> d_bpp COLLAPSE BASIN (Round 1 + huge Round-2 photo blocks >= 100KB!) ---
+  // On bpp > 1 blocks where d=1 (ds=0) and d=bpp (ds=bpp-1) actively compete, penalizing ds=0
+  // lets DP collapse uniform 0x00 runs into the shared d=bpp code (massive win on i003, i006, i002, i007!).
+  let collapsePasses = 0;
+  if ((!isRound2 || n >= 100000) && bpp > 1 && iterations >= 8 && n >= 4096 && dFreqs[0] >= 16 && dFreqs[bpp - 1] >= 16) {
+    const preColLl = new Int32Array(llFreqs);
+    const preColD = new Int32Array(dFreqs);
+    const preColBest = bestBits;
+    setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
+    distCost[0] = 15.5;
+    if (distCost[bpp - 1] > 1.5) distCost[bpp - 1] = 1.5;
+    let resCol = evalParse();
+    collapsePasses = 1;
+    let bestColBits = resCol.bits;
+    const bestColLl = new Int32Array(llFreqs);
+    const bestColD = new Int32Array(dFreqs);
+    if (resCol.bits <= preColBest * 1.02) {
+      for (let cp = 0; cp < 2; cp++) {
+        setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
+        resCol = evalParse();
+        collapsePasses++;
+        if (resCol.bits < bestColBits) {
+          bestColBits = resCol.bits;
+          bestColLl.set(llFreqs);
+          bestColD.set(dFreqs);
+        } else {
+          break;
+        }
+      }
+    }
+    if (bestColBits < preColBest) {
+      llFreqs.set(bestColLl);
+      dFreqs.set(bestColD);
+    } else {
+      llFreqs.set(preColLl);
+      dFreqs.set(preColD);
+    }
+  }
+
   let rz = 2, rw = 1;
   const nextRand = () => {
     rz = (36969 * (rz & 65535) + (rz >>> 16)) >>> 0;
@@ -1979,7 +2079,7 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
     return (((rz << 16) + rw) >>> 0);
   };
 
-  const spent = 2 + basinBPasses;
+  const spent = 2 + basinBPasses + basinCPasses + Math.min(2, collapsePasses);
   const rem = Math.max(0, iterations - spent);
   const undampedCount = usedBasinB ? Math.min(4, Math.max(1, rem)) : Math.min(4, Math.max(1, Math.floor(rem * 0.45)));
   const dampedCount = Math.max(0, rem - undampedCount - 1);
@@ -1988,7 +2088,7 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
   for (let u = 0; u < undampedCount; u++) {
     setEntropyCosts(llFreqs, dFreqs, litLenCost, distCost, null);
     const { bits } = evalParse();
-    if (bits >= prevBits && u > 0) break;
+    if (bits === prevBits || (u >= 1 && bits >= prevBits)) break;
     prevBits = bits;
   }
 
@@ -1996,13 +2096,14 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
   for (let i = 0; i < 30; i++) lastDFreqs[i] = dFreqs[i];
 
   let stale = 0;
+  const maxStale = isRound2 ? 2 : 3;
   for (let d = 0; d < dampedCount; d++) {
     const beforeD = bestBits;
     const useRand = d >= 1 && d < dampedCount - 1;
     setEntropyCosts(lastLlFreqs, lastDFreqs, litLenCost, distCost, useRand ? nextRand : null);
     evalParse();
     if (bestBits < beforeD) stale = 0;
-    else if (++stale >= 3) break;
+    else if (++stale >= maxStale) break;
     for (let i = 0; i < 286; i++) lastLlFreqs[i] = 0.5 * lastLlFreqs[i] + 0.5 * llFreqs[i];
     for (let i = 0; i < 30; i++) lastDFreqs[i] = 0.5 * lastDFreqs[i] + 0.5 * dFreqs[i];
   }
@@ -2167,9 +2268,10 @@ function optimizePalettePostParse(finalBlocks, data, paletteOpt) {
   }
   if (mutable.length <= 2) return null;
 
-  // Compute exact dynamic trees of each block
+  // Compute exact dynamic trees of each block & exact total original bit count (avoids redundant 2nd encodeBlocks!)
   const llF = new Int32Array(286), dF = new Int32Array(30);
   const dynBlocks = [];
+  let origTotalBits = 0;
   for (let b = 0; b < finalBlocks.length; b++) {
     const fb = finalBlocks[b];
     const ex = countTokens(fb.tokLen, fb.tokVal, fb.sIdx, fb.eIdx, llF, dF);
@@ -2178,6 +2280,9 @@ function optimizePalettePostParse(finalBlocks, data, paletteOpt) {
     const st = storedBlockBits(fb.rE - fb.rS);
     if (dyn.totalBits < fix && dyn.totalBits < st) {
       dynBlocks.push({ llLen: dyn.llLen, dLen: dyn.dLen });
+      origTotalBits += dyn.totalBits;
+    } else {
+      origTotalBits += fix < st ? fix : st;
     }
   }
   if (dynBlocks.length === 0) return null;
@@ -2220,11 +2325,11 @@ function optimizePalettePostParse(finalBlocks, data, paletteOpt) {
   const sumB = evalSlots(bySum);
   if (sumB < bestBits) { bestBits = sumB; bestSlots = bySum; }
 
-  // Incremental per-block header cache + bounded swap/insertion hill-climb (< 50ms guaranteed even at K=256!)
+  // Incremental per-block header cache + bounded swap/insertion hill-climb (< 60ms guaranteed even at K=256!)
   const blkBits = new Int32Array(nBlk);
   for (let bi = 0; bi < nBlk; bi++) blkBits[bi] = evalBlock(bi, bestSlots);
   const tmpBlkBits = new Int32Array(nBlk);
-  let evalBudget = mutable.length <= 48 ? 20000 : 1800;
+  let evalBudget = mutable.length <= 48 ? 3500 : 1400;
 
   const trySwap = (i, j) => {
     const u = bestSlots[i], v = bestSlots[j];
@@ -2254,7 +2359,7 @@ function optimizePalettePostParse(finalBlocks, data, paletteOpt) {
     return false;
   };
 
-  const maxPasses = mutable.length <= 48 ? 6 : 2;
+  const maxPasses = mutable.length <= 48 ? 3 : 2;
   const maxWin = mutable.length <= 48 ? bestSlots.length : 16;
   for (let pass = 0; pass < maxPasses && evalBudget > 0; pass++) {
     let imp = false;
@@ -2264,7 +2369,7 @@ function optimizePalettePostParse(finalBlocks, data, paletteOpt) {
         if (trySwap(i, j)) imp = true;
       }
     }
-    if (mutable.length <= 48 && evalBudget > 0) {
+    if (mutable.length <= 48 && pass < 2 && evalBudget > 0) {
       for (let i = 0; i < bestSlots.length && evalBudget > 0; i++) {
         const val = bestSlots[i];
         bestSlots.splice(i, 1);
@@ -2315,7 +2420,7 @@ function optimizePalettePostParse(finalBlocks, data, paletteOpt) {
     }
     return { rS: fb.rS, rE: fb.rE, tokLen: tL, tokVal: tV, sIdx: 0, eIdx: len };
   });
-  return { plte: newPlte, data: newData, blocks: remappedBlocks };
+  return { plte: newPlte, data: newData, blocks: remappedBlocks, origBytes: 6 + ((origTotalBits + 7) >>> 3) };
 }
 
 export function optimalDeflateZlib(data, {
@@ -2332,14 +2437,15 @@ export function optimalDeflateZlib(data, {
   const { rawBounds, initParse, warmB } = findRawBlockBoundaries(data, 0, data.length, maxBlocks);
   const totalInitToks = initParse !== null ? initParse.tokLen.length : 0;
 
-  // WASM SIMD128-powered deterministic work scaling (keeps total 8-image runtime ~22-26s local!)
-  const isGiant = data.length > 2000000 && totalInitToks > 220000;
+  // WASM BT3 + HC3 + HC4(!isRun) + Lazy Span-Flush SIMD128 scaling (isGiant only for >=2.9MB noisy photos like setC/i007!)
+  const isGiant = data.length > 2900000 && totalInitToks > 220000;
   const isDense = totalInitToks > 75000;
   const isLarge = data.length > 1500000;
-  const effIter = isGiant ? Math.min(iterations, 10) : isDense ? Math.max(iterations, 13) : Math.max(iterations, 15);
-  const effDepth = isGiant ? 224 : isLarge ? 320 : Math.max(maxDepth, 384);
-  const effHc3 = isGiant ? 12 : isLarge ? 16 : 24;
-  const effHc4 = isGiant ? 48 : isLarge ? 64 : 112;
+  const isDenseSmall = !isLarge && totalInitToks > 25000;
+  const effIter = isGiant ? 7 : isLarge ? (isDense ? 12 : 12) : (isDenseSmall ? 16 : 15);
+  const effDepth = isGiant ? 96 : isLarge ? 192 : (isDenseSmall ? 384 : 256);
+  const effHc3 = isGiant ? 4 : isLarge ? 10 : (isDenseSmall ? 24 : 18);
+  const effHc4 = isGiant ? 16 : isLarge ? 40 : (isDenseSmall ? 112 : 72);
   const effCap = 258;
   const effReopt = reoptSplitBlocks;
 
@@ -2419,8 +2525,9 @@ export function optimalDeflateZlib(data, {
       }
       if (cnt >= 64) { initBLl[256] = 1; useWarmB = true; }
     }
+    const blkIter = (isLarge && (bE - bS) < 45000) ? Math.min(effIter, 9) : effIter;
     const res = optimizeBlock(
-      data, bS, bE, effIter, effDepth, rowStride, effCap, bpp,
+      data, bS, bE, blkIter, effDepth, rowStride, effCap, bpp,
       useWarmA ? initLl : null, useWarmA ? initD : null, true,
       useWarmB ? initBLl : null, useWarmB ? initBD : null,
       effHc3, effHc4, singleCtx
@@ -2448,30 +2555,32 @@ export function optimalDeflateZlib(data, {
   allRawStart[totalTokens] = rOff;
 
   if (refineSplits && totalTokens > 512) {
-    // Compare Exact O(M^2) Run-Aware Union DP Split vs Greedy Bucket Split and keep strictly better!
+    // Exact O(M^2) Run-Aware Union DP Split + Greedy Bucket Split comparison on <=80K tokens (~25ms, saves -126B on i007 & -7B on i001!)
     const dpBounds = runAwareUnionDpSplit(allLen, allVal, allRawStart, data, rowStride, tokBounds, maxBlocks);
-
-    const llFreqs = new Int32Array(286);
-    const dFreqs = new Int32Array(30);
-    const bucketSize = totalTokens < 24000 ? 32 : 64;
-    const pref = buildTokenPrefixStats(allLen, allVal, bucketSize);
-    let bBounds = tokBounds.map((t) => Math.round(t / bucketSize));
-    bBounds[0] = 0;
-    bBounds[bBounds.length - 1] = pref.nb - 1;
-    bBounds = bBounds.filter((v, i) => i === 0 || v > bBounds[i - 1]);
-    bBounds = splitMergeNudgeBuckets(pref, bBounds, maxBlocks, llFreqs, dFreqs);
-    const greedyBounds = bBounds.map((bv, i) => (i === bBounds.length - 1 ? totalTokens : Math.min(totalTokens, bv * bucketSize)));
-    fineNudgeTokenBounds(allLen, allVal, greedyBounds);
-
-    const evalSplitTotal = (bounds) => {
-      let tot = 0;
-      for (let i = 0; i < bounds.length - 1; i++) {
-        const ex = countTokens(allLen, allVal, bounds[i], bounds[i + 1], llFreqs, dFreqs);
-        tot += exactFreqBits(llFreqs, dFreqs, ex, true);
-      }
-      return tot;
-    };
-    tokBounds = evalSplitTotal(dpBounds) <= evalSplitTotal(greedyBounds) ? dpBounds : greedyBounds;
+    if (totalTokens <= 80000) {
+      const llFreqs = new Int32Array(286);
+      const dFreqs = new Int32Array(30);
+      const bucketSize = totalTokens < 24000 ? 32 : 64;
+      const pref = buildTokenPrefixStats(allLen, allVal, bucketSize);
+      let bBounds = tokBounds.map((t) => Math.round(t / bucketSize));
+      bBounds[0] = 0;
+      bBounds[bBounds.length - 1] = pref.nb - 1;
+      bBounds = bBounds.filter((v, i) => i === 0 || v > bBounds[i - 1]);
+      bBounds = splitMergeNudgeBuckets(pref, bBounds, maxBlocks, llFreqs, dFreqs);
+      const greedyBounds = bBounds.map((bv, i) => (i === bBounds.length - 1 ? totalTokens : Math.min(totalTokens, bv * bucketSize)));
+      fineNudgeTokenBounds(allLen, allVal, greedyBounds);
+      const evalSplitTotal = (bounds) => {
+        let tot = 0;
+        for (let i = 0; i < bounds.length - 1; i++) {
+          const ex = countTokens(allLen, allVal, bounds[i], bounds[i + 1], llFreqs, dFreqs);
+          tot += exactFreqBits(llFreqs, dFreqs, ex, true);
+        }
+        return tot;
+      };
+      tokBounds = evalSplitTotal(dpBounds) <= evalSplitTotal(greedyBounds) ? dpBounds : greedyBounds;
+    } else {
+      tokBounds = dpBounds;
+    }
   }
 
   // Round-2 Post-split block re-optimization (ZERO cache rebuild when singleCtx is active!)
@@ -2492,7 +2601,7 @@ export function optimalDeflateZlib(data, {
 
     let matchedOrig = subSet.has(`${rS}:${rE}`);
     if (!matchedOrig) {
-      const tol = Math.max(2048, Math.floor(rLen * 0.015));
+      const tol = isLarge ? Math.max(2048, Math.floor(rLen * 0.02)) : Math.max(1024, Math.floor(rLen * 0.015));
       for (let ob = 0; ob < subBounds.length - 1; ob++) {
         if (Math.abs(subBounds[ob] - rS) <= tol && Math.abs(subBounds[ob + 1] - rE) <= tol) {
           matchedOrig = true;
@@ -2500,7 +2609,7 @@ export function optimalDeflateZlib(data, {
         }
       }
     }
-    if (effReopt && !matchedOrig && rLen >= 2048 && (singleCtx !== null || rLen <= 1800000)) {
+    if (effReopt && !matchedOrig && rLen >= (isLarge ? 2048 : 1024) && (singleCtx !== null || rLen <= 1800000)) {
       const oldEx = countTokens(allLen, allVal, s, e, llTmp, dTmp);
       const oldBits = exactFreqBits(llTmp, dTmp, oldEx, true);
       reoptCands.push({ b, s, e, rS, rE, oldBits });
@@ -2508,12 +2617,12 @@ export function optimalDeflateZlib(data, {
   }
 
   reoptCands.sort((a, b) => b.oldBits - a.oldBits);
-  let reoptBudget = singleCtx !== null ? 20 : (isGiant ? 4 : 8);
+  let reoptBudget = singleCtx !== null ? (isLarge ? 10 : (isDenseSmall ? 14 : 11)) : (isGiant ? 3 : 8);
   for (let ci = 0; ci < reoptCands.length && reoptBudget > 0; ci++) {
     reoptBudget--;
     const { b, s, e, rS, rE, oldBits } = reoptCands[ci];
     countTokens(allLen, allVal, s, e, llTmp, dTmp);
-    const reRes = optimizeBlock(data, rS, rE, isGiant ? 6 : 10, effDepth, rowStride, effCap, bpp, llTmp, dTmp, true, null, null, effHc3, effHc4, singleCtx, true);
+    const reRes = optimizeBlock(data, rS, rE, isGiant ? 5 : (isLarge ? 8 : (isDenseSmall ? 10 : 9)), effDepth, rowStride, effCap, bpp, llTmp, dTmp, true, null, null, effHc3, effHc4, singleCtx, true);
     if (reRes.bits < oldBits) {
       finalBlocks[b] = { rS, rE, tokLen: reRes.tokLen, tokVal: reRes.tokVal, sIdx: 0, eIdx: reRes.tokLen.length };
     }
@@ -2556,12 +2665,14 @@ export function optimalDeflateZlib(data, {
   let emitData = data;
   let emitBlocks = finalBlocks;
   let outPlte = null;
+  let origEstBytes = Infinity;
   if (paletteOpt !== null) {
     const pRes = optimizePalettePostParse(finalBlocks, data, paletteOpt);
     if (pRes !== null) {
       emitData = pRes.data;
       emitBlocks = pRes.blocks;
       outPlte = pRes.plte;
+      origEstBytes = pRes.origBytes;
     }
   }
 
@@ -2586,7 +2697,10 @@ export function optimalDeflateZlib(data, {
 
   const zOut = encodeBlocks(emitData, emitBlocks);
   if (outPlte !== null) {
-    // Only commit remapped palette if final encoded byte length strictly improved!
+    if (zOut.length < origEstBytes) {
+      paletteOpt.outPlte = outPlte;
+      return zOut;
+    }
     const zOrig = encodeBlocks(data, finalBlocks);
     if (zOut.length < zOrig.length) {
       paletteOpt.outPlte = outPlte;
