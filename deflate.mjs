@@ -1491,7 +1491,7 @@ function fineNudgeTokenBounds(tokLen, tokVal, tokBounds) {
     }
   };
 
-  const steps = tokLen.length > 150000 ? [64, 16, 4] : tokLen.length > 90000 ? [32, 8, 2] : [32, 8, 2, 1];
+  const steps = tokLen.length > 260000 ? [64, 16, 4] : [32, 8, 2, 1];
   for (let i = 1; i < tokBounds.length - 1; i++) {
     const l = tokBounds[i - 1], r = tokBounds[i + 1];
     let m = tokBounds[i];
@@ -2120,7 +2120,7 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
   const spent = 2 + basinBPasses + (data.length > 1500000 ? Math.min(1, basinCPasses) : basinCPasses) + collapsePasses;
   const rem = Math.max(0, iterations - spent);
   const undampedCount = rem === 0 ? 0 : (usedBasinB ? Math.min(3, rem) : Math.min(3, Math.max(1, Math.floor(rem * 0.5))));
-  const dampedCount = Math.min(data.length > 1500000 ? 1 : 4, Math.max(0, rem - undampedCount));
+  const dampedCount = Math.min(iterations <= 7 ? 1 : (data.length > 1500000 ? 3 : 5), Math.max(0, rem - undampedCount));
 
   let prevBits = bestBits;
   for (let u = 0; u < undampedCount; u++) {
@@ -2150,7 +2150,7 @@ function optimizeBlock(data, blockStart, blockEnd, iterations, maxDepth, rowStri
   for (let p = 0; p < maxPolish; p++) {
     const beforeBest = bestBits;
     const extraBest = countTokens(bestTokLen, bestTokVal, 0, bestTokLen.length, llFreqs, dFreqs);
-    const bestDyn = buildBestDynamicTree(llFreqs, dFreqs, extraBest, true);
+    const bestDyn = buildBestDynamicTree(llFreqs, dFreqs, extraBest, p < maxPolish - 1);
     llLen.set(bestDyn.llLen);
     dLen.set(bestDyn.dLen);
     let maxLL = 1, maxD = 1;
@@ -2480,10 +2480,10 @@ export function optimalDeflateZlib(data, {
   const isDense = totalInitToks > 75000;
   const isLarge = data.length > 1500000;
   const isDenseSmall = !isLarge && totalInitToks > 25000;
-  const effIter = isGiant ? 7 : isLarge ? 10 : (isDenseSmall ? 12 : 14);
-  const effDepth = isGiant ? 96 : isLarge ? 128 : (isDenseSmall ? 256 : 320);
-  const effHc3 = isGiant ? 4 : isLarge ? 8 : (isDenseSmall ? 18 : 24);
-  const effHc4 = isGiant ? 16 : isLarge ? 24 : (isDenseSmall ? 64 : 96);
+  const effIter = isGiant ? 7 : isLarge ? 12 : (isDenseSmall ? 13 : 14);
+  const effDepth = isGiant ? 96 : isLarge ? 192 : (isDenseSmall ? 256 : 320);
+  const effHc3 = isGiant ? 4 : isLarge ? 12 : (isDenseSmall ? 18 : 24);
+  const effHc4 = isGiant ? 16 : isLarge ? 40 : (isDenseSmall ? 64 : 96);
   const effCap = 258;
   const effReopt = reoptSplitBlocks;
 
@@ -2661,7 +2661,7 @@ export function optimalDeflateZlib(data, {
     reoptBudget--;
     const { b, s, e, rS, rE, oldBits } = reoptCands[ci];
     countTokens(allLen, allVal, s, e, llTmp, dTmp);
-    const reRes = optimizeBlock(data, rS, rE, isGiant ? 4 : (isLarge ? 5 : 6), effDepth, rowStride, effCap, bpp, llTmp, dTmp, (rE - rS) >= (isLarge ? 32768 : 8192), null, null, effHc3, effHc4, singleCtx, true);
+    const reRes = optimizeBlock(data, rS, rE, isGiant ? 4 : (isLarge ? 5 : 6), effDepth, rowStride, effCap, bpp, llTmp, dTmp, (rE - rS) >= (isLarge ? 24576 : 8192), null, null, effHc3, effHc4, singleCtx, true);
     if (reRes.bits < oldBits) {
       finalBlocks[b] = { rS, rE, tokLen: reRes.tokLen, tokVal: reRes.tokVal, sIdx: 0, eIdx: reRes.tokLen.length };
     }
@@ -2746,7 +2746,7 @@ export function optimalDeflateZlib(data, {
       }
       if (newBits < curBits || (!isLarge && shiftedCands.length > 0)) {
         shiftedCands.sort((a, b) => b.oldBits - a.oldBits);
-        const p2bReoptMax = isLarge ? 2 : 3;
+        const p2bReoptMax = isLarge ? 3 : 4;
         for (let ci = 0; ci < shiftedCands.length && ci < p2bReoptMax; ci++) {
           const { b, s, e, rS, rE, oldBits } = shiftedCands[ci];
           countTokens(p2Len, p2Val, s, e, llTmp, dTmp);

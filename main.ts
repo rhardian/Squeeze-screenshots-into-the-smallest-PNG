@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { decodePng, pngOfForm } from './png.mjs';
 import { formsOf } from './color.mjs';
-import { screenCandidates } from './filter.mjs';
+import { screenCandidates, applyFilterSeq } from './filter.mjs';
 import { optimalDeflateZlib } from './deflate.mjs';
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -101,6 +101,68 @@ export function squeezePng(rgba, width, height) {
         winnerForm = adj2.form;
         bestZlib = adj2.zlib;
         bestTotal = bestZlib !== null ? bestZlib.length + chunkOverhead(winnerForm) : Infinity;
+      }
+    }
+  }
+
+  // Fast global L4-screened/L6-confirmed exact-f2 per-run refinement on compact rec16/smartUp flat-palette winners!
+  const palRunCheck = winner.form.colourType === 3 && winner.form.tag !== 'pal-ramp' ? isExactPalF0OrUp(winner) : null;
+  if (palRunCheck !== null && palRunCheck.hasF2) {
+    const rowLen = width + 1;
+    const z6Init = deflateSync(winner.raw, { level: 6, memLevel: 8 }).length;
+    if (z6Init <= 18000) {
+      const s = winner.form.samples;
+      const isIdent = new Uint8Array(height);
+      for (let y = 1; y < height; y++) {
+        let same = true, tr = 0;
+        const r = y * width, pr = r - width;
+        for (let x = 0; x < width; x++) if (s[r + x] !== s[pr + x]) { same = false; break; }
+        if (!same) continue;
+        for (let x = 1; x < width; x++) if (s[r + x] !== s[r + x - 1]) { tr++; break; }
+        if (tr >= 1) isIdent[y] = 1;
+      }
+      const runs = [];
+      for (let y = 1; y < height; ) {
+        if (!isIdent[y]) { y++; continue; }
+        let e = y + 1;
+        while (e < height && isIdent[e]) e++;
+        runs.push({ s: y, e });
+        y = e;
+      }
+      if (runs.length > 0 && runs.length <= 80) {
+        const f0Raw = applyFilterSeq(s, width, height, 1, 0);
+        const f2Raw = applyFilterSeq(s, width, height, 1, 2);
+        const types = new Uint8Array(height);
+        for (let y = 0; y < height; y++) types[y] = winner.raw[y * rowLen];
+        const raw = winner.raw.slice();
+        let curZ4 = deflateSync(raw, { level: 4, memLevel: 7 }).length;
+        let curZ = z6Init;
+        let changed = false;
+        for (let ri = 0; ri < runs.length; ri++) {
+          const run = runs[ri];
+          const cf = types[run.s], af = cf === 2 ? 0 : 2;
+          const src = af === 2 ? f2Raw : f0Raw;
+          for (let y = run.s; y < run.e; y++) raw.set(src.subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+          const l4 = deflateSync(raw, { level: 4, memLevel: 7 }).length;
+          let accept = false;
+          if (l4 <= curZ4 + 3) {
+            const l = deflateSync(raw, { level: 6, memLevel: 8 }).length;
+            if (l + 2 <= curZ) {
+              curZ = l;
+              curZ4 = l4;
+              changed = true;
+              accept = true;
+              for (let y = run.s; y < run.e; y++) types[y] = af;
+            }
+          }
+          if (!accept) {
+            const back = cf === 2 ? f2Raw : f0Raw;
+            for (let y = run.s; y < run.e; y++) raw.set(back.subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+          }
+        }
+        if (changed) {
+          winner = { ...winner, raw, types, zlib: null };
+        }
       }
     }
   }
