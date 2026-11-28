@@ -600,180 +600,11 @@ function evalDualBand(raw, height, rowLen, level = 6, runMemo = null, stratHint 
 }
 
 /**
- * Ultra-fast 1-pass top-3 Rolling-32K DP Row Filter Optimizer for dense greyscale (`bpp=1`, `ct=0`).
- */
-function fastDpRowFilter(pre, height, rowLen, seedRaw, E, switchPenaltyBits = 0) {
-  const raw = seedRaw.slice();
-  const types = new Uint8Array(height);
-  const stripes = 8;
-  const rowsPerStripe = Math.ceil(height / stripes);
-  const llFreq = new Int32Array(286), dFreq = new Int32Array(30);
-  const stripeLL = Array.from({ length: stripes }, () => new Float64Array(286));
-  const stripeLen = Array.from({ length: stripes }, () => new Float64Array(259));
-  const stripeDist = Array.from({ length: stripes }, () => new Float64Array(30));
-
-  const { tokLen, tokVal, tokRawPos } = fastLazyParse(raw, 0, raw.length, 3, 16, false);
-  let idx = 0;
-  const nTok = tokLen.length;
-  for (let st = 0; st < stripes; st++) {
-    const yEnd = Math.min(height, (st + 1) * rowsPerStripe);
-    const rawEnd = yEnd * rowLen;
-    llFreq.fill(0); dFreq.fill(0);
-    while (idx < nTok && tokRawPos[idx] < rawEnd) {
-      const l = tokLen[idx];
-      if (l === 0) llFreq[tokVal[idx]]++;
-      else { llFreq[LEN_SYM[l]]++; dFreq[DIST_SYM_TAB[tokVal[idx]]]++; }
-      idx++;
-    }
-    llFreq[256] = 1;
-    let llSum = 0, dSum = 0;
-    for (let i = 0; i < 286; i++) llSum += llFreq[i];
-    for (let i = 0; i < 30; i++) dSum += dFreq[i];
-    const invLl = 1 / Math.max(1, llSum), invD = 1 / Math.max(1, dSum);
-    const logLl = Math.log2(Math.max(2, llSum)), logD = Math.log2(Math.max(2, dSum));
-    const sLL = stripeLL[st];
-    for (let i = 0; i < 286; i++) sLL[i] = llFreq[i] > 0 ? Math.min(15, -Math.log2(llFreq[i] * invLl)) : Math.min(15.5, logLl + 1);
-    const sLen = stripeLen[st];
-    for (let l = 3; l <= 258; l++) sLen[l] = sLL[LEN_SYM[l]] + LEN_EXTRA[l];
-    const sDist = stripeDist[st];
-    for (let d = 0; d < 30; d++) sDist[d] = (dFreq[d] > 0 ? Math.min(15, -Math.log2(dFreq[d] * invD)) : Math.min(15.5, logD + 1)) + DIST_EBITS[d];
-  }
-
-  const head = new Int32Array(HASH_SIZE).fill(-1);
-  const prev = new Int32Array(WIN_SIZE).fill(-1);
-  const localHead = new Int32Array(4096);
-  const localStamp = new Int32Array(4096);
-  let lStamp = 0;
-  const dp = new Float64Array(rowLen + 1);
-  let prevT = -1;
-  const candT = new Int32Array(5);
-
-  for (let y = 0; y < height; y++) {
-    const st = Math.min(stripes - 1, (y / rowsPerStripe) | 0);
-    const sLL = stripeLL[st], sLen = stripeLen[st], sDist = stripeDist[st];
-    const at = y * rowLen;
-    const minHist = at > WIN_SIZE ? at - WIN_SIZE : 0;
-
-    const eOff = y * 5;
-    const ord = [0, 1, 2, 3, 4];
-    ord.sort((a, b) => E[eOff + a] - E[eOff + b]);
-    let nCand = 0;
-    const seedT = seedRaw[at];
-    candT[nCand++] = seedT;
-    if (prevT !== -1 && prevT !== seedT) candT[nCand++] = prevT;
-    for (let k = 0; k < 3; k++) {
-      const t = ord[k];
-      let has = false;
-      for (let j = 0; j < nCand; j++) if (candT[j] === t) { has = true; break; }
-      if (!has && nCand < 3) candT[nCand++] = t;
-    }
-
-    let bestT = seedT, bestCost = Infinity;
-    for (let ci = 0; ci < nCand; ci++) {
-      const t = candT[ci];
-      const tr = pre[t].subarray(at, at + rowLen);
-      dp.fill(1e18);
-      dp[0] = (prevT !== -1 && t !== prevT) ? switchPenaltyBits : 0;
-      lStamp++;
-
-      let aborted = false;
-      for (let i = 0; i < rowLen; i++) {
-        const base = dp[i];
-        if (base >= bestCost) { aborted = true; break; }
-        const litC = base + sLL[tr[i]];
-        if (litC < dp[i + 1]) dp[i + 1] = litC;
-
-        const rem = rowLen - i;
-        if (rem < 3) continue;
-        const b0 = tr[i], b1 = tr[i + 1], b2 = tr[i + 2];
-        let bestL = 2;
-
-        if (i > 0 && tr[i - 1] === b0 && b1 === b0 && b2 === b0) {
-          let l = 3;
-          const lim = rem < 258 ? rem : 258;
-          while (l < lim && tr[i + l] === b0) l++;
-          const c = base + sDist[0] + sLen[l];
-          if (c < dp[i + l]) dp[i + l] = c;
-          if (l > 4) {
-            const c3 = base + sDist[0] + sLen[3];
-            if (c3 < dp[i + 3]) dp[i + 3] = c3;
-          }
-          bestL = l;
-        }
-
-        const lh = ((b0 << 6) ^ (b1 << 3) ^ b2) & 4095;
-        if (bestL < 36 && localStamp[lh] === lStamp) {
-          const lp = localHead[lh];
-          if (lp < i && tr[lp + bestL] === tr[i + bestL] && tr[lp] === b0 && tr[lp + 1] === b1 && tr[lp + 2] === b2) {
-            let l = 3;
-            const lim = rem < 258 ? rem : 258;
-            while (l < lim && tr[lp + l] === tr[i + l]) l++;
-            if (l > bestL) {
-              const c = base + sDist[DIST_SYM_TAB[i - lp]] + sLen[l];
-              if (c < dp[i + l]) dp[i + l] = c;
-              bestL = l;
-            }
-          }
-        }
-        localStamp[lh] = lStamp;
-        localHead[lh] = i;
-
-        if (bestL < 36 && y > 0) {
-          const h = ((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK;
-          let p = head[h];
-          let steps = 0, lastP = at;
-          const lim = rem < 258 ? rem : 258;
-          let endByte = tr[i + bestL];
-          while (p >= minHist && steps < 8) {
-            if (p >= lastP) break;
-            lastP = p;
-            steps++;
-            if (raw[p + bestL] === endByte && raw[p] === b0 && raw[p + 1] === b1 && raw[p + 2] === b2) {
-              const dist = (at + i) - p;
-              if (dist <= WIN_SIZE) {
-                let l = 3;
-                const avail = lim < at - p ? lim : at - p;
-                while (l < avail && raw[p + l] === tr[i + l]) l++;
-                if (l > bestL) {
-                  const c = base + sDist[DIST_SYM_TAB[dist]] + sLen[l];
-                  if (c < dp[i + l]) dp[i + l] = c;
-                  bestL = l;
-                  if (bestL >= 36 || i + bestL >= rowLen) break;
-                  endByte = tr[i + bestL];
-                }
-              }
-            }
-            p = prev[p & WIN_MASK];
-          }
-        }
-      }
-      if (!aborted && dp[rowLen] < bestCost) { bestCost = dp[rowLen]; bestT = t; }
-    }
-
-    types[y] = bestT;
-    prevT = bestT;
-    const win = pre[bestT].subarray(at, at + rowLen);
-    raw.set(win, at);
-
-    const insEnd = at + rowLen - 2;
-    let rb = -1, rc = 0;
-    for (let p = at; p < insEnd; p++) {
-      const b0 = raw[p];
-      if (b0 === rb) { if (++rc > 6) continue; } else { rb = b0; rc = 1; }
-      const h = ((b0 << 10) ^ (raw[p + 1] << 5) ^ raw[p + 2]) & HASH_MASK;
-      prev[p & WIN_MASK] = head[h];
-      head[h] = p;
-    }
-  }
-  return { types, raw };
-}
-
-/**
- * Centered-Window L4 Rolling-32K Post-Filter for dense greyscale (`ct=0`, e.g. i004):
+ * Centered-Window L6 Rolling-32K Post-Filter for dense greyscale (`ct=0`, e.g. i004):
  * Evaluates each scanline inside its `[y-2 .. y+2]` centered context with full 32K backward
- * dictionary at zlib level 4, strictly capturing both backward and forward LZ77 dictionary utility!
+ * dictionary at zlib level 6 (`memLevel: 8`), capturing both backward and forward LZ77 utility.
  */
-function postFilterCenteredL4(pre, height, rowLen, seedRaw, E = null) {
+function postFilterCenteredL6(pre, height, rowLen, seedRaw, E = null) {
   const raw = seedRaw.slice();
   const types = new Uint8Array(height);
   for (let y = 0; y < height; y++) types[y] = raw[y * rowLen];
@@ -786,7 +617,7 @@ function postFilterCenteredL4(pre, height, rowLen, seedRaw, E = null) {
     if (E !== null) {
       const eOff = y * 5;
       const ord = [0, 1, 2, 3, 4].sort((a, b) => E[eOff + a] - E[eOff + b]);
-      // Skip interior clear-winner rows (saves ~55% of zlib calls on dense greyscale while keeping optimal -16B accuracy!)
+      // Skip interior clear-winner rows (saves ~55% of zlib calls on dense greyscale while keeping optimal accuracy!)
       if (curT === ord[0] && (y === 0 || types[y - 1] === curT) && E[eOff + ord[1]] > E[eOff + ord[0]] * 1.07) {
         continue;
       }
@@ -809,7 +640,7 @@ function postFilterCenteredL4(pre, height, rowLen, seedRaw, E = null) {
     const winEnd = w1 * rowLen;
     const winLen = winEnd - winStart;
     const dict = winStart === 0 ? null : raw.subarray(Math.max(0, winStart - WIN_SIZE), winStart);
-    const opts = dict ? { level: 4, memLevel: 8, dictionary: dict } : { level: 4, memLevel: 8 };
+    const opts = dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 };
     const winView = buf.subarray(0, winLen);
     winView.set(raw.subarray(winStart, winEnd), 0);
     const relAt = (y - w0) * rowLen;
@@ -831,6 +662,73 @@ function postFilterCenteredL4(pre, height, rowLen, seedRaw, E = null) {
     }
   }
   return { types, raw };
+}
+
+/**
+ * Boundary-Zone 1-Row Centered L6 Polish for mixed rich/alpha (`bpp >= 2`, `<= 175KB`):
+ * Refines scanlines within ±2 rows of filter transitions using a centered `[y-4 .. y+4]` dual-strategy
+ * L6 window with full 32K backward dictionary, requiring a strict >= 3B local improvement.
+ */
+function polishTransitionsL6(pre, height, rowLen, typesIn, rawIn) {
+  const types = typesIn.slice();
+  const raw = rawIn.slice();
+  const mark = new Uint8Array(height);
+  let nMark = 0;
+  for (let y = 1; y < height; y++) {
+    if (types[y] !== types[y - 1]) {
+      const lo = Math.max(0, y - 2);
+      const hi = Math.min(height, y + 3);
+      for (let r = lo; r < hi; r++) {
+        if (!mark[r]) { mark[r] = 1; nMark++; }
+      }
+    }
+  }
+  if (nMark === 0 || nMark > 80) return null;
+
+  const wb = 4, wa = 4;
+  const buf = new Uint8Array((wb + wa + 1) * rowLen);
+  let flips = 0;
+  for (let y = 0; y < height; y++) {
+    if (!mark[y]) continue;
+    const curT = types[y];
+    const w0 = Math.max(0, y - wb);
+    const w1 = Math.min(height, y + 1 + wa);
+    const winStart = w0 * rowLen;
+    const winEnd = w1 * rowLen;
+    const dict = winStart === 0 ? null : raw.subarray(Math.max(0, winStart - WIN_SIZE), winStart);
+    const oD = dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 };
+    const oF = dict
+      ? { level: 6, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict }
+      : { level: 6, memLevel: 8, strategy: constants.Z_FILTERED };
+    const winView = buf.subarray(0, winEnd - winStart);
+    winView.set(raw.subarray(winStart, winEnd), 0);
+    const relAt = (y - w0) * rowLen;
+    const at = y * rowLen;
+    const end = at + rowLen;
+
+    const evalDual = () => {
+      const ld = deflateSync(winView, oD).length;
+      if (ld < 80) return ld;
+      const lf = deflateSync(winView, oF).length;
+      return lf < ld ? lf : ld;
+    };
+
+    const curL = evalDual();
+    let bestT = curT;
+    let bestL = curL - 2; // require strict >= 3B gain to resist small-window jitter
+    for (let t = 0; t < 5; t++) {
+      if (t === curT) continue;
+      winView.set(pre[t].subarray(at, end), relAt);
+      const l = evalDual();
+      if (l < bestL) { bestL = l; bestT = t; }
+    }
+    if (bestT !== curT) {
+      types[y] = bestT;
+      raw.set(pre[bestT].subarray(at, end), at);
+      flips++;
+    }
+  }
+  return flips > 0 ? { types, raw } : null;
 }
 
 function refinePaletteByLzLiterals(form, rawF0, width, height) {
@@ -1096,7 +994,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
     //    - Giant dense photo images (> 195KB): 10/16-row Dual-Strategy Strip Viterbi ([25, 65] / [40, 85]) + Snap!
     if (bpp >= 2) {
       if (useBidi) {
-        const allowTwoBlk = entry.bestSize > 175000;
+        const allowTwoBlk = entry.bestSize > 175000 || (form.colourType === 6 && entry.f0Sz < entry.f4Sz);
         const { C, nS } = computeBidiStripCost(pre, height, rowLen, 8, 6);
         const snapCache = new Map();
         const bidiPlans = [];
@@ -1212,13 +1110,11 @@ export function screenCandidates(forms, width, height, topK = 2) {
           }
         }
 
-        // 6. Fast 1-pass top-3 rolling-32K DP row filter + Centered-Window L4 Post-Filter on dense greyscale (bpp=1, ct=0)
+        // 6. Centered-Window L6 Rolling-32K Post-Filter seeded directly from localCands[0] on dense greyscale (bpp=1, ct=0)
         if (di === 0 && form.colourType === 0 && bpp === 1 && bestLocal.size < f0Sz * 0.85) {
           localCands.sort((a, b) => a.size - b.size);
-          const dp0 = fastDpRowFilter(pre, height, rowLen, localCands[0].raw, E, 0);
-          addLocal(dp0.types, dp0.raw, 'dpRow0');
-          const pf4 = postFilterCenteredL4(pre, height, rowLen, dp0.raw, E);
-          addLocal(pf4.types, pf4.raw, 'dpRow0Pf4');
+          const pf6 = postFilterCenteredL6(pre, height, rowLen, localCands[0].raw, E);
+          addLocal(pf6.types, pf6.raw, 'pf6');
         }
       }
     }
@@ -1290,6 +1186,21 @@ export function screenCandidates(forms, width, height, topK = 2) {
       c.zlib = res.zlib;
     }
     topPool.sort((a, b) => a.size - b.size);
+    // Boundary-zone 1-row centered L6 polish on winning bidi8 plan (mixed rich/alpha <= 175KB)
+    if (primary.bestSize <= 175000 && topPool.length > 0 && topPool[0].types) {
+      const win = topPool[0];
+      const preWin = preCache.get(win.form);
+      if (preWin) {
+        const rowLen = width * win.form.bpp + 1;
+        const pol = polishTransitionsL6(preWin, height, rowLen, win.types, win.raw);
+        if (pol !== null) {
+          win.types = pol.types;
+          win.raw = pol.raw;
+          win.label += '+pol';
+          win.zlib = null;
+        }
+      }
+    }
     return topPool.slice(0, topK);
   }
 

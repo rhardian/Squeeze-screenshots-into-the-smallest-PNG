@@ -1,4 +1,4 @@
-# Squeeze Screenshots into the Smallest PNG (v14.4)
+# Squeeze Screenshots into the Smallest PNG (v15.0)
 
 Pure JavaScript/TypeScript + programmatic WebAssembly SIMD128 lossless PNG re-encoder for Node 22 (zero external dependencies, zero precompiled binary blobs, 100% deterministic byte-for-byte, exact pixel-for-pixel RGBA8 lossless including RGB channels of `alpha = 0` pixels).
 
@@ -9,10 +9,10 @@ Pure JavaScript/TypeScript + programmatic WebAssembly SIMD128 lossless PNG re-en
    - Evaluates multiple palette orderings: frequency-sorted (`pal-count`), border-pinned (`pal-edge0`), LZ-literal frequency (`pal-lz`), luminance (`pal-lum`), `bg0`-pinned Zeng adjacency (`pal-adj`), and index-2 pinned `pal-adj2`.
    - **Dual-Plan 16-Row Palette Recombination (`:rec16`)**: selects exact `Filter 0` vs `SmartUp` (`Filter 2` on non-trivial identical scanlines) per 16-row strip with 32K backward context while preserving 100% exact post-parse multi-block palette permutation optimization.
 
-2. **Bidirectional L6 Strip Viterbi, Dual-Plan Filter Recombination & Centered-Window L4 Post-Filter (`filter.mjs`)**:
-   - **Bidirectional L6 `memLevel=8` 8-Row Strip Viterbi (`0.65 * fwd32K + 0.35 * bwd32K`) + WideSnap (`±14`, `[8,4,2,1]`, `32K` dict, cross-plan memoized + strategy-locked)**: accurately locks onto UI toolbars, photo cards, and alpha regions on mixed rich/alpha screenshots with zero Linux glibc `mmap`/`munmap` overhead (every zlib buffer `<= 64 KB`), plus **Two-Block UI<->Photo Split Scoring** on dense photo-card layouts (`> 175KB` L3) and **16-Row Bidirectional L5 Strip Viterbi** on mixed greyscale (`ct=0`).
-   - **Dual-Plan Filter Recombination (`bidi8rec`)**: selectively recombines `bidi8p55` and `bidi8p25` on contiguous disagreement runs with strict local gain and global dual-band verification.
-   - **Centered-Window L4 Rolling-32K Post-Filter (`postFilterCenteredL4`)**: refines `fastDpRowFilter` scanlines on dense greyscale screenshots (`ct=0`) inside a `[y-2 .. y+2]` centered window with full 32K backward dictionary.
+2. **Bidirectional L6 Strip Viterbi, Boundary Transition Polish & Centered-Window L6 Post-Filter (`filter.mjs`)**:
+   - **Bidirectional L6 `memLevel=8` 8-Row Strip Viterbi (`0.65 * fwd32K + 0.35 * bwd32K`) + WideSnap (`±14`, `[8,4,2,1]`, `32K` dict, cross-plan memoized + strategy-locked)**: accurately locks onto UI toolbars, photo cards, and alpha regions on mixed rich/alpha screenshots with zero Linux glibc `mmap`/`munmap` overhead (every zlib buffer `<= 64 KB`), plus **Two-Block UI<->Photo Split Scoring** on dense photo-card layouts (`> 175KB` L3) and UI-dominant RGBA (`ct=6 && f0 < f4`), and **16-Row Bidirectional L5 Strip Viterbi** on mixed greyscale (`ct=0`).
+   - **Dual-Plan Filter Recombination (`bidi8rec`) + Boundary-Zone 1-Row Centered L6 Polish (`polishTransitionsL6`)**: selectively recombines `bidi8p55` and `bidi8p25` on contiguous disagreement runs, then refines scanlines within `±2` rows of filter transitions on mixed rich/alpha layouts (`<= 175KB`) in a `[y-4 .. y+4]` dual-strategy L6 window with 32K backward context.
+   - **Centered-Window L6 Rolling-32K Post-Filter (`postFilterCenteredL6`)**: seeded directly from the winning Viterbi/snapped filter plan on dense greyscale screenshots (`ct=0`), refining scanlines inside a `[y-2 .. y+2]` centered window with full 32K backward dictionary at zlib level 6 (`memLevel: 8`).
    - **Memoized 50/50 Dual-Band + Whole Ranker (`evalDualBand`)** across all non-trivial filter candidates.
 
 3. **Programmatic WebAssembly SIMD128 30-Bucket Optimal DEFLATE (`wasm_deflate.mjs`, `deflate.mjs`)**:
@@ -23,5 +23,5 @@ Pure JavaScript/TypeScript + programmatic WebAssembly SIMD128 lossless PNG re-en
 
 ## Verification
 
-- Verified 100% lossless pixel-exact across 32 screenshots (`practice`: `809,153` in `16.5s`, `setA`: `820,777` in `16.0s`, `setB`: `814,235+` in `15.4s`, `setC`: `798,555+` in `17.3s`, peak RSS `< 300 MB`, zero `memLevel: 9` calls).
+- Verified 100% lossless pixel-exact across 32 screenshots (`practice`: `809,366` in `16.6s`, `setA`: `820,880` in `16.0s`, `setB`: `814,777` in `15.2s`, `setC`: `798,667` in `17.7s`, peak RSS `< 290 MB`, zero `memLevel: 9` calls).
 - Official `makefun check` passes (`0 failed`, `<= 1 MiB`) and `makefun grade-local` reproduces byte-for-byte across dual executions.
