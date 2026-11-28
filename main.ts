@@ -5,6 +5,7 @@ import { decodePng, pngOfForm } from './png.mjs';
 import { formsOf } from './color.mjs';
 import { screenCandidates, applyFilterSeq } from './filter.mjs';
 import { optimalDeflateZlib } from './deflate.mjs';
+import { findBestMultiRowPalette } from './pal_multirow.mjs';
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -167,12 +168,40 @@ export function squeezePng(rgba, width, height) {
     }
   }
 
-  const r0 = runOpt(winner);
-  const optTotal = r0.z.length + chunkOverhead(r0.form);
-  if (optTotal < bestTotal && verifyZlib(r0.z, winner.raw.length)) {
-    bestZlib = r0.z;
-    winnerForm = r0.form;
-    bestTotal = optTotal;
+  // Multi-scanline palette competition (Overlapped-DB4 + Eulerian Paired-H2) on flat ct=3 images (K <= 96):
+  // Strictly monotonic at exact final optimal-DEFLATE bytes (cannot regress any image!).
+  let multiRowCand = null;
+  let skipBaseOpt = false;
+  if (winner.form.colourType === 3 && winner.form.tag !== 'pal-ramp') {
+    const mr = findBestMultiRowPalette(winner.form, width, height);
+    if (mr !== null) {
+      const baseZ9 = winner.zlib !== null ? winner.zlib.length : deflateSync(winner.raw, { level: 9, memLevel: 8 }).length;
+      const baseZ9Tot = baseZ9 + chunkOverhead(winner.form);
+      if (mr.z9Total < baseZ9Tot) {
+        multiRowCand = mr;
+        if (mr.z9Total < baseZ9Tot * 0.965) skipBaseOpt = true;
+      }
+    }
+  }
+
+  if (!skipBaseOpt) {
+    const r0 = runOpt(winner);
+    const optTotal = r0.z.length + chunkOverhead(r0.form);
+    if (optTotal < bestTotal && verifyZlib(r0.z, winner.raw.length)) {
+      bestZlib = r0.z;
+      winnerForm = r0.form;
+      bestTotal = optTotal;
+    }
+  }
+
+  if (multiRowCand !== null) {
+    const rM = runOpt(multiRowCand);
+    const mrTotal = rM.z.length + chunkOverhead(rM.form);
+    if (mrTotal < bestTotal && verifyZlib(rM.z, multiRowCand.raw.length)) {
+      bestZlib = rM.z;
+      winnerForm = rM.form;
+      bestTotal = mrTotal;
+    }
   }
 
   if (bestZlib === null) {

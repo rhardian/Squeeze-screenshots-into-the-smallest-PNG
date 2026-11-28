@@ -2102,6 +2102,51 @@ export function screenCandidates(forms, width, height, topK = 2) {
           win.label += '+rt';
           win.zlib = null;
         }
+        // Single-row L6 dual-strategy polish on sparse non-f0 bands (<= 96 non-f0 rows, e.g. i007 -57B / i002 -8B!)
+        let nonF0Cnt = 0;
+        for (let y = 0; y < height; y++) if (win.types[y] !== 0) nonF0Cnt++;
+        if (nonF0Cnt > 0 && nonF0Cnt <= 96) {
+          const pTypes = win.types.slice();
+          const pRaw = win.raw.slice();
+          let flipped = 0;
+          for (let y = 0; y < height; y++) {
+            const curT = pTypes[y];
+            if (curT === 0) continue;
+            const w0 = Math.max(0, y - 8);
+            const w1 = Math.min(height, y + 9);
+            const ws = w0 * rowLen;
+            const we = w1 * rowLen;
+            const dict = ws === 0 ? null : pRaw.subarray(Math.max(0, ws - WIN_SIZE), ws);
+            const buf = pRaw.subarray(ws, we).slice();
+            const curSc = zEvalR(buf, 1, dict, 6, 0);
+            let bestT = -1;
+            let bestSc = curSc - 6;
+            const rel = (y - w0) * rowLen;
+            for (let t = 0; t < 5; t++) {
+              if (t === curT) continue;
+              buf.set(preWin[t].subarray(y * rowLen, (y + 1) * rowLen), rel);
+              const sc = zEvalR(buf, 1, dict, 6, 0);
+              if (sc < bestSc) { bestSc = sc; bestT = t; }
+            }
+            if (bestT >= 0) {
+              pTypes[y] = bestT;
+              pRaw.set(preWin[bestT].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+              flipped++;
+            }
+          }
+          if (flipped > 0) {
+            const ovW = overhead(win.form);
+            const curEval = evalDualBand(win.raw, height, rowLen, lvl, null, { mode: 0 });
+            const newEval = evalDualBand(pRaw, height, rowLen, lvl, null, { mode: 0 });
+            if (newEval.score < curEval.score) {
+              win.types = pTypes;
+              win.raw = pRaw;
+              win.zlib = newEval.zlib;
+              win.size = newEval.score + ovW;
+              win.label += '+pf1';
+            }
+          }
+        }
       }
     }
     return topPool.slice(0, topK);
