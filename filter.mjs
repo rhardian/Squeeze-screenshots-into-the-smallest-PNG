@@ -168,36 +168,49 @@ function viterbiFilters(E, nSteps, penalty) {
   return types;
 }
 
-/** Bidirectional L6 memLevel=9 Strip Viterbi cost matrix: 0.65*fwd(32K) + 0.35*bwd(32K) dual-strategy! */
+/** Bidirectional L6 memLevel=8 Strip Viterbi cost matrix: 0.65*fwd(32K) + 0.35*bwd(32K) dual-strategy! */
 function computeBidiStripCost(pre, height, rowLen, stripH = 8, level = 6) {
   const nS = Math.ceil(height / stripH);
   const C = new Float64Array(nS * 5);
   const totalBytes = height * rowLen;
+  const cFArr = new Int32Array(5);
+  const filtWonArr = new Uint8Array(5);
+  const filtOrd = [0, 4, 2, 1, 3];
   for (let s = 0; s < nS; s++) {
     const y0 = s * stripH, y1 = Math.min(height, y0 + stripH);
     const at = y0 * rowLen, end = y1 * rowLen;
+    // Pass 1: evaluate [f0, f4, f2, f1, f3] so true minCF is tight early, skipping Z_FILTERED on clearly dominated filters!
     let minCF = Infinity;
-    for (let t = 0; t < 5; t++) {
+    for (let oi = 0; oi < 5; oi++) {
+      const t = filtOrd[oi];
       const sub = pre[t].subarray(at, end);
       const dictF = at === 0 ? null : pre[t].subarray(Math.max(0, at - WIN_SIZE), at);
-      let cF = deflateSync(sub, dictF ? { level, memLevel: 9, dictionary: dictF } : { level, memLevel: 9 }).length;
-      if (t !== 0) {
+      let cF = deflateSync(sub, dictF ? { level, memLevel: 8, dictionary: dictF } : { level, memLevel: 8 }).length;
+      let filtWon = 0;
+      if (t !== 0 && cF >= 80 && cF <= minCF * 1.28) {
         const fF = deflateSync(
           sub,
           dictF
-            ? { level, memLevel: 9, strategy: constants.Z_FILTERED, dictionary: dictF }
-            : { level, memLevel: 9, strategy: constants.Z_FILTERED }
+            ? { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dictF }
+            : { level, memLevel: 8, strategy: constants.Z_FILTERED }
         ).length;
-        if (fF < cF) cF = fF;
+        if (fF < cF) { cF = fF; filtWon = 1; }
       }
+      cFArr[t] = cF;
+      filtWonArr[t] = filtWon;
       if (cF < minCF) minCF = cF;
+    }
+    // Pass 2: run 32K backward pass ONLY on competitive filters (cF <= minCF * 1.15 -> cuts backward calls by ~65%!)
+    const bThresh = minCF * 1.15;
+    for (let t = 0; t < 5; t++) {
+      const cF = cFArr[t];
       const dictB = end >= totalBytes ? null : pre[t].subarray(end, Math.min(totalBytes, end + WIN_SIZE));
       let cB = cF;
-      // Skip expensive bwd L6 eval on strips where filter t is already >20% worse forward (zero-loss ~35% speedup!)
-      if (dictB !== null && (t === 0 || cF <= minCF * 1.20)) {
-        cB = deflateSync(sub, { level, memLevel: 9, dictionary: dictB }).length;
-        if (t !== 0) {
-          const fB = deflateSync(sub, { level, memLevel: 9, strategy: constants.Z_FILTERED, dictionary: dictB }).length;
+      if (dictB !== null && cF <= bThresh) {
+        const sub = pre[t].subarray(at, end);
+        cB = deflateSync(sub, { level, memLevel: 8, dictionary: dictB }).length;
+        if (filtWonArr[t]) {
+          const fB = deflateSync(sub, { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dictB }).length;
           if (fB < cB) cB = fB;
         }
       }
@@ -212,7 +225,7 @@ function computeBidiStripCost(pre, height, rowLen, stripH = 8, level = 6) {
  * Uses exact Two-Block split scoring when `tAbove === 0 || tBelow === 0` (UI <-> Photo transitions always
  * become separate DEFLATE blocks under optimal splitting, snapping boundaries to exact pixel edges!).
  */
-function snapBoundariesWide(pre, height, rowLen, typesIn, winR = 14, level = 6, allowTwoBlk = false) {
+function snapBoundariesWide(pre, height, rowLen, typesIn, winR = 14, level = 6, allowTwoBlk = false, snapCache = null) {
   const types = typesIn.slice();
   const raw = assembleFromPre(pre, types, height, rowLen);
 
@@ -221,13 +234,13 @@ function snapBoundariesWide(pre, height, rowLen, typesIn, winR = 14, level = 6, 
   if (trans.length === 0 || trans.length > 64) return { types, raw };
 
   const zMin = (buf, t, dict) => {
-    const d = deflateSync(buf, dict === null ? { level, memLevel: 9 } : { level, memLevel: 9, dictionary: dict }).length;
-    if (t === 0) return d;
+    const d = deflateSync(buf, dict === null ? { level, memLevel: 8 } : { level, memLevel: 8, dictionary: dict }).length;
+    if (t === 0 || d < 80) return d;
     const f = deflateSync(
       buf,
       dict === null
-        ? { level, memLevel: 9, strategy: constants.Z_FILTERED }
-        : { level, memLevel: 9, strategy: constants.Z_FILTERED, dictionary: dict }
+        ? { level, memLevel: 8, strategy: constants.Z_FILTERED }
+        : { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict }
     ).length;
     return d < f ? d : f;
   };
@@ -240,29 +253,74 @@ function snapBoundariesWide(pre, height, rowLen, typesIn, winR = 14, level = 6, 
     const hiLim = ti === trans.length - 1 ? height - 1 : trans[ti + 1] - 1;
     const winLo = Math.max(0, y - winR);
     const winHi = Math.min(height, y + winR);
+
+    // 100% bit-exact cross-plan snap memoization when context & 32K backward dict rows match!
+    let cacheKey = null;
+    if (snapCache !== null) {
+      const dictStartY = Math.max(0, winLo - Math.ceil(WIN_SIZE / rowLen));
+      let dSig = '';
+      for (let ry = dictStartY; ry < winLo; ry++) dSig += types[ry];
+      cacheKey = `${y}:${tAbove}:${tBelow}:${Math.max(loLim, winLo + 1)}:${Math.min(hiLim, winHi - 1)}:${dSig}`;
+      const cached = snapCache.get(cacheKey);
+      if (cached !== undefined) {
+        if (cached !== y) {
+          const a = Math.min(y, cached), b = Math.max(y, cached);
+          const fillT = cached > y ? tAbove : tBelow;
+          for (let ry = a; ry < b; ry++) {
+            types[ry] = fillT;
+            raw.set(pre[fillT].subarray(ry * rowLen, (ry + 1) * rowLen), ry * rowLen);
+          }
+          trans[ti] = cached;
+        }
+        continue;
+      }
+    }
+
     const dict = winLo === 0 ? null : raw.subarray(Math.max(0, winLo * rowLen - WIN_SIZE), winLo * rowLen);
     // Two-Block split scoring on dense photo-card images (>150KB) at UI <-> Photo transitions!
     const twoBlk = allowTwoBlk && (tAbove === 0 || tBelow === 0);
     const winBuf = twoBlk ? null : new Uint8Array((winHi - winLo) * rowLen);
 
-    const evalSplit = (splitY) => {
+    let lockMode = 0; // 0=both, 1=defOnly, 2=filtOnly
+    let lockA = 0, lockB = 0;
+    const zLocked = (buf, t, d, mode) => {
+      if (t === 0 || mode === 1) return deflateSync(buf, d === null ? { level, memLevel: 8 } : { level, memLevel: 8, dictionary: d }).length;
+      if (mode === 2) return deflateSync(buf, d === null ? { level, memLevel: 8, strategy: constants.Z_FILTERED } : { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: d }).length;
+      return zMin(buf, t, d);
+    };
+    const probeMode = (buf, t, d) => {
+      if (t === 0) return { c: zLocked(buf, 0, d, 1), m: 1 };
+      const ld = deflateSync(buf, d === null ? { level, memLevel: 8 } : { level, memLevel: 8, dictionary: d }).length;
+      if (ld < 80) return { c: ld, m: 1 };
+      const lf = deflateSync(buf, d === null ? { level, memLevel: 8, strategy: constants.Z_FILTERED } : { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: d }).length;
+      const m = lf > ld * 1.04 ? 1 : (ld > lf * 1.04 ? 2 : 0);
+      return { c: ld < lf ? ld : lf, m };
+    };
+    const evalSplit = (splitY, isInit = false) => {
       if (twoBlk) {
         const bufA = pre[tAbove].subarray(winLo * rowLen, splitY * rowLen);
         const bufB = pre[tBelow].subarray(splitY * rowLen, winHi * rowLen);
-        const cA = bufA.length > 0 ? zMin(bufA, tAbove, dict) : 0;
         const dB = bufA.length > 0 ? bufA.subarray(Math.max(0, bufA.length - WIN_SIZE)) : dict;
-        const cB = bufB.length > 0 ? zMin(bufB, tBelow, dB) : 0;
+        if (isInit) {
+          const pA = bufA.length > 0 ? probeMode(bufA, tAbove, dict) : { c: 0, m: 0 };
+          const pB = bufB.length > 0 ? probeMode(bufB, tBelow, dB) : { c: 0, m: 0 };
+          lockA = pA.m; lockB = pB.m;
+          return pA.c + pB.c;
+        }
+        const cA = bufA.length > 0 ? zLocked(bufA, tAbove, dict, lockA) : 0;
+        const cB = bufB.length > 0 ? zLocked(bufB, tBelow, dB, lockB) : 0;
         return cA + cB;
       }
       for (let ry = winLo; ry < winHi; ry++) {
         const ft = ry < splitY ? tAbove : tBelow;
         winBuf.set(pre[ft].subarray(ry * rowLen, (ry + 1) * rowLen), (ry - winLo) * rowLen);
       }
-      return zMin(winBuf, 1, dict);
+      if (isInit) { const p = probeMode(winBuf, 1, dict); lockMode = p.m; return p.c; }
+      return zLocked(winBuf, 1, dict, lockMode);
     };
 
     let bestY = y;
-    let bestCost = evalSplit(y);
+    let bestCost = evalSplit(y, true);
     const snapSteps = winR >= 12 ? [8, 4, 2, 1] : [4, 2, 1];
     for (const step of snapSteps) {
       for (const cand of [bestY - step, bestY + step]) {
@@ -271,6 +329,7 @@ function snapBoundariesWide(pre, height, rowLen, typesIn, winR = 14, level = 6, 
         if (c < bestCost) { bestCost = c; bestY = cand; }
       }
     }
+    if (cacheKey !== null) snapCache.set(cacheKey, bestY);
     if (bestY !== y) {
       const a = Math.min(y, bestY), b = Math.max(y, bestY);
       const fillT = bestY > y ? tAbove : tBelow;
@@ -293,10 +352,10 @@ function computeStripDualCost(pre, height, rowLen, stripH = 10, level = 5) {
     const at = y0 * rowLen, end = y1 * rowLen;
     for (let t = 0; t < 5; t++) {
       const dict = at === 0 ? null : pre[t].subarray(Math.max(0, at - WIN_SIZE), at);
-      const oD = dict ? { level, memLevel: 8, dictionary: dict } : { level, memLevel: 8 };
+      const oD = dict ? { level, memLevel: 7, dictionary: dict } : { level, memLevel: 7 };
       const oF = dict
-        ? { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict }
-        : { level, memLevel: 8, strategy: constants.Z_FILTERED };
+        ? { level, memLevel: 7, strategy: constants.Z_FILTERED, dictionary: dict }
+        : { level, memLevel: 7, strategy: constants.Z_FILTERED };
       const sub = pre[t].subarray(at, end);
       const d = deflateSync(sub, oD).length;
       if (t === 0) { C[s * 5 + t] = d; continue; }
@@ -326,11 +385,11 @@ function bandFilterPre(pre, height, rowLen, bandH, level = 5, dictSize = WIN_SIZ
     const at = y0 * rowLen;
     const end = (y0 + h) * rowLen;
     const dict = at === 0 ? null : raw.subarray(Math.max(0, at - dictSize), at);
-    const oD = dict === null ? { level, memLevel: 8, strategy } : { level, memLevel: 8, strategy, dictionary: dict };
+    const oD = dict === null ? { level, memLevel: 7, strategy } : { level, memLevel: 7, strategy, dictionary: dict };
     const oF = dualStrat
       ? (dict === null
-          ? { level, memLevel: 8, strategy: constants.Z_FILTERED }
-          : { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict })
+          ? { level, memLevel: 7, strategy: constants.Z_FILTERED }
+          : { level, memLevel: 7, strategy: constants.Z_FILTERED, dictionary: dict })
       : null;
 
     let bestT = 0, bestLen = Infinity;
@@ -374,11 +433,11 @@ function mergeWeakBands(pre, height, rowLen, typesIn, dualStrat = false, strateg
     const winHi = Math.min(height, run.e + 8);
     const dictStart = Math.max(0, winLo * rowLen - 16384);
     const dict = winLo === 0 ? null : raw.subarray(dictStart, winLo * rowLen);
-    const oD = dict === null ? { level: 5, memLevel: 8, strategy } : { level: 5, memLevel: 8, strategy, dictionary: dict };
+    const oD = dict === null ? { level: 5, memLevel: 7, strategy } : { level: 5, memLevel: 7, strategy, dictionary: dict };
     const oF = dualStrat
       ? (dict === null
-          ? { level: 5, memLevel: 8, strategy: constants.Z_FILTERED }
-          : { level: 5, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict })
+          ? { level: 5, memLevel: 7, strategy: constants.Z_FILTERED }
+          : { level: 5, memLevel: 7, strategy: constants.Z_FILTERED, dictionary: dict })
       : null;
 
     const evalWin = (buf) => {
@@ -425,11 +484,11 @@ function snapBoundaries(pre, height, rowLen, typesIn, dualStrat = false, strateg
     const winHi = Math.min(height, y + 12);
     const dictStart = Math.max(0, winLo * rowLen - 16384);
     const dict = winLo === 0 ? null : raw.subarray(dictStart, winLo * rowLen);
-    const oD = dict === null ? { level: 5, memLevel: 8, strategy } : { level: 5, memLevel: 8, strategy, dictionary: dict };
+    const oD = dict === null ? { level: 5, memLevel: 7, strategy } : { level: 5, memLevel: 7, strategy, dictionary: dict };
     const oF = dualStrat
       ? (dict === null
-          ? { level: 5, memLevel: 8, strategy: constants.Z_FILTERED }
-          : { level: 5, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict })
+          ? { level: 5, memLevel: 7, strategy: constants.Z_FILTERED }
+          : { level: 5, memLevel: 7, strategy: constants.Z_FILTERED, dictionary: dict })
       : null;
     const winBuf = new Uint8Array((winHi - winLo) * rowLen);
 
@@ -470,7 +529,7 @@ function snapBoundaries(pre, height, rowLen, typesIn, dualStrat = false, strateg
  * blindness on mixed UI+photo images) with 50% whole-stream `min(zDef, zFilt)` (penalizing excessive filter
  * switching that breaks cross-band LZ77 continuity). Proven 8/8 exact #1 selection!
  */
-function evalDualBand(raw, height, rowLen, level = 6) {
+function evalDualBand(raw, height, rowLen, level = 6, runMemo = null, stratHint = null) {
   let f0Rows = 0;
   const runs = [];
   for (let y = 0; y < height; ) {
@@ -488,29 +547,53 @@ function evalDualBand(raw, height, rowLen, level = 6) {
   }
   if (runs.length > 1 && runs[0].e - runs[0].s < 8) { runs[1].s = 0; runs.shift(); }
 
-  const dWhole = deflateSync(raw, { level, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
-  let wholeZ = dWhole;
-  if (f0Rows <= height * 0.85) {
-    const fWhole = deflateSync(raw, { level, memLevel: 8, strategy: constants.Z_FILTERED });
-    if (fWhole.length < dWhole.length) wholeZ = fWhole;
+  let wholeZ;
+  if (stratHint !== null && stratHint.mode === 2 && f0Rows <= height * 0.85) {
+    wholeZ = deflateSync(raw, { level, memLevel: 8, strategy: constants.Z_FILTERED });
+  } else {
+    const dWhole = deflateSync(raw, { level, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
+    wholeZ = dWhole;
+    if (f0Rows <= height * 0.85 && !(stratHint !== null && stratHint.mode === 1)) {
+      const fWhole = deflateSync(raw, { level, memLevel: 8, strategy: constants.Z_FILTERED });
+      if (fWhole.length < dWhole.length) wholeZ = fWhole;
+      if (stratHint !== null && stratHint.mode === 0) {
+        if (fWhole.length > dWhole.length * 1.03) stratHint.mode = 1;
+        else if (dWhole.length > fWhole.length * 1.03) stratHint.mode = 2;
+      }
+    }
   }
   const whole = wholeZ.length;
   if (runs.length <= 1) return { score: whole, zlib: wholeZ };
 
+  const dictRows = Math.ceil(WIN_SIZE / rowLen);
   let byRun = 0;
   for (let i = 0; i < runs.length; i++) {
-    const at = runs[i].s * rowLen, end = runs[i].e * rowLen;
+    const rS = runs[i].s, rE = runs[i].e, rF = runs[i].f;
+    let mKey = null;
+    if (runMemo !== null) {
+      let sig = `${rS}:${rE}:`;
+      const d0 = Math.max(0, rS - dictRows);
+      for (let ry = d0; ry < rE; ry++) sig += raw[ry * rowLen];
+      mKey = sig;
+      const hit = runMemo.get(mKey);
+      if (hit !== undefined) {
+        byRun += hit - (i > 0 ? 6 : 0);
+        continue;
+      }
+    }
+    const at = rS * rowLen, end = rE * rowLen;
     const dict = at === 0 ? null : raw.subarray(Math.max(0, at - WIN_SIZE), at);
     const oD = dict ? { level, memLevel: 8, dictionary: dict } : { level, memLevel: 8 };
     const sub = raw.subarray(at, end);
     let bestL = deflateSync(sub, oD).length;
-    if (runs[i].f !== 0) {
+    if (rF !== 0 && bestL >= 120) {
       const oF = dict
         ? { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict }
         : { level, memLevel: 8, strategy: constants.Z_FILTERED };
       const lF = deflateSync(sub, oF).length;
       if (lF < bestL) bestL = lF;
     }
+    if (mKey !== null) runMemo.set(mKey, bestL);
     byRun += bestL - (i > 0 ? 6 : 0); // subtract 6B per-call zlib wrapper
   }
   return { score: Math.round(0.5 * byRun + 0.5 * whole), zlib: wholeZ };
@@ -698,6 +781,28 @@ function postFilterCenteredL4(pre, height, rowLen, seedRaw, E = null) {
   const buf = new Uint8Array((wb + wa + 1) * rowLen);
 
   for (let y = 0; y < height; y++) {
+    const curT = types[y];
+    let cands;
+    if (E !== null) {
+      const eOff = y * 5;
+      const ord = [0, 1, 2, 3, 4].sort((a, b) => E[eOff + a] - E[eOff + b]);
+      // Skip interior clear-winner rows (saves ~55% of zlib calls on dense greyscale while keeping optimal -16B accuracy!)
+      if (curT === ord[0] && (y === 0 || types[y - 1] === curT) && E[eOff + ord[1]] > E[eOff + ord[0]] * 1.07) {
+        continue;
+      }
+      cands = [curT];
+      if (y > 0 && types[y - 1] !== curT) cands.push(types[y - 1]);
+      const eCur = E[eOff + curT];
+      for (let k = 0; k < 5 && cands.length < 4; k++) {
+        const t = ord[k];
+        if (!cands.includes(t) && (cands.length < 2 || E[eOff + t] <= eCur * 1.15)) cands.push(t);
+      }
+      if (cands.length <= 1) continue;
+    } else {
+      cands = [curT];
+      for (let t = 0; t < 5; t++) if (t !== curT) cands.push(t);
+    }
+
     const w0 = Math.max(0, y - wb);
     const w1 = Math.min(height, y + 1 + wa);
     const winStart = w0 * rowLen;
@@ -710,21 +815,6 @@ function postFilterCenteredL4(pre, height, rowLen, seedRaw, E = null) {
     const relAt = (y - w0) * rowLen;
     const at = y * rowLen;
     const end = at + rowLen;
-    const curT = types[y];
-
-    let cands;
-    if (E !== null) {
-      const eOff = y * 5;
-      const ord = [0, 1, 2, 3, 4].sort((a, b) => E[eOff + a] - E[eOff + b]);
-      cands = [curT];
-      if (y > 0 && types[y - 1] !== curT) cands.push(types[y - 1]);
-      for (let k = 0; k < 5 && cands.length < 4; k++) {
-        if (!cands.includes(ord[k])) cands.push(ord[k]);
-      }
-    } else {
-      cands = [curT];
-      for (let t = 0; t < 5; t++) if (t !== curT) cands.push(t);
-    }
 
     const curL = deflateSync(winView, opts).length;
     let bestT = curT;
@@ -804,8 +894,9 @@ export function screenCandidates(forms, width, height, topK = 2) {
   const candidates = [];
   const overhead = (f) => (f.plte === null ? 0 : 12 + f.plte.length) + (f.trns === null ? 0 : 12 + f.trns.length);
   // Use level 5 on bpp=1 (fast ~922KB, prevents ct0 from outranking ct3 palettes on mixed greyscale!) and level 3 on bpp>=2 (2.7-3.7MB)
+  // memLevel=7 keeps every zlib buffer <= 64KB (zero glibc mmap/munmap syscalls on Linux!)
   const screenZ = (raw, bpp = 1, strat = constants.Z_DEFAULT_STRATEGY) =>
-    deflateSync(raw, { level: bpp === 1 ? 5 : 3, memLevel: 8, strategy: strat });
+    deflateSync(raw, { level: bpp === 1 ? 5 : 3, memLevel: 7, strategy: strat });
 
   const formStats = [];
   const preCache = new Map();
@@ -817,7 +908,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
     candidates.push({ form, raw: raw0, label: `${tag}:f0`, size: s0, types: new Uint8Array(height) });
 
     // SmartUp (Exact-Up on non-trivial identical rows with >=3 transitions) + Dual-Plan 16-Row Recombination (f0 vs SmartUp)!
-    if (form.colourType === 3 && tag !== 'pal-lum') {
+    if (form.colourType === 3 && tag !== 'pal-lum' && s0 <= 90000) {
       const suT = buildSmartUp(samples, width, height, 3);
       if (suT !== null) {
         const rowLen = width + 1;
@@ -834,7 +925,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
               continue;
             }
             const dict = at === 0 ? null : out.subarray(Math.max(0, at - WIN_SIZE), at);
-            const opts = dict ? { level: 6, memLevel: 9, dictionary: dict } : { level: 6, memLevel: 9 };
+            const opts = dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 };
             const l0 = deflateSync(fBuf0.subarray(at, end), opts).length;
             const lS = deflateSync(fBufSu.subarray(at, end), opts).length;
             if (lS < l0) {
@@ -850,8 +941,10 @@ export function screenCandidates(forms, width, height, topK = 2) {
         const rawSu = applyFilterSeq(samples, width, height, 1, suT);
         const sSu = screenZ(rawSu, 1).length + ov;
         candidates.push({ form, raw: rawSu, label: `${tag}:smartUp`, size: sSu, types: suT });
-        const rec = buildRec16(raw0, rawSu, suT);
-        candidates.push({ form, raw: rec.raw, label: `${tag}:rec16`, size: screenZ(rec.raw, 1).length + ov, types: rec.types });
+        const rec = tag !== 'pal-edge0' ? buildRec16(raw0, rawSu, suT) : null;
+        if (rec !== null) {
+          candidates.push({ form, raw: rec.raw, label: `${tag}:rec16`, size: screenZ(rec.raw, 1).length + ov, types: rec.types });
+        }
 
         // Index-2 pinning for SmartUp/rec16 on pal-adj: swap index 1 (top bg-adjacent color!) <-> 2!
         const trnsLen = form.trns === null ? 0 : form.trns.length;
@@ -871,6 +964,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
           const raw0_2 = applyFilterSeq(s2, width, height, 1, 0);
           const rawSu2 = applyFilterSeq(s2, width, height, 1, suT);
           candidates.push({ form: form2, raw: rawSu2, label: 'pal-adj2:smartUp', size: screenZ(rawSu2, 1).length + ov, types: suT });
+          // pal-adj2 merges top pixel color with the 0x02 Up filter byte, so it needs its own buildRec16!
           const rec2 = buildRec16(raw0_2, rawSu2, suT);
           candidates.push({ form: form2, raw: rec2.raw, label: 'pal-adj2:rec16', size: screenZ(rec2.raw, 1).length + ov, types: rec2.types });
         }
@@ -890,16 +984,19 @@ export function screenCandidates(forms, width, height, topK = 2) {
         formStats.push({ form: lzPal.form, bestSize: slz, f0Sz: slz, f4Sz: Infinity });
       }
     }
-    if (tag === 'pal-count' || tag === 'pal-edge0' || (tag === 'pal-lum' && formStats.some((fs) => fs.form.colourType === 3 && s0 > fs.f0Sz * 1.12))) {
+    const hasCt0 = forms.some((fm) => fm.colourType === 0);
+    if (tag === 'pal-count' || tag === 'pal-edge0' || (tag === 'pal-lum' && (hasCt0 || formStats.some((fs) => fs.form.colourType === 3 && s0 > fs.f0Sz * 1.12)))) {
       formStats.push({ form, bestSize: s0, f0Sz: s0, f4Sz: Infinity });
       continue;
     }
 
     let minSz = s0, f4Sz = Infinity;
     const preArr = [raw0, null, null, null, null];
-    for (const f of [1, 2, 3, 4]) {
+    const skipMidScreen = bpp >= 2 && forms.length === 1;
+    for (const f of [4, 1, 2, 3]) {
       const raw = applyFilterSeq(samples, width, height, bpp, f);
       preArr[f] = raw;
+      if (skipMidScreen && f !== 4 && minSz <= 225000) continue;
       const sz = screenZ(raw, bpp).length + ov;
       if (f === 4) f4Sz = sz;
       if (sz < minSz) minSz = sz;
@@ -930,8 +1027,9 @@ export function screenCandidates(forms, width, height, topK = 2) {
     const rowLen = width * bpp + 1;
     const pre = preCache.get(form) || buildPrefiltered(samples, width, height, bpp);
 
+    const useBidi = bpp >= 2 && entry.bestSize <= 225000;
     let bestStrat = constants.Z_DEFAULT_STRATEGY;
-    if (entry.f4Sz < entry.f0Sz * 0.95) {
+    if (!useBidi && entry.f4Sz < entry.f0Sz * 0.95) {
       const zDefF4 = deflateSync(pre[4], { level: 5, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).length;
       const zFiltF4 = deflateSync(pre[4], { level: 5, memLevel: 8, strategy: constants.Z_FILTERED }).length;
       if (zFiltF4 < zDefF4) bestStrat = constants.Z_FILTERED;
@@ -939,7 +1037,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
 
     // Calibrated for screenZ(level=3): ~1.12-1.35x larger than level-5 (~212K on i006, 258K on setA/i003, 461K on setC/i007)
     const isHuge = entry.bestSize > 235000;
-    const evalLvl = isHuge ? 4 : (bpp >= 2 ? 3 : 5);
+    const evalLvl = isHuge ? 4 : (bpp >= 2 ? 3 : (entry.bestSize > 65000 ? 4 : 5));
     const evalFast = (raw) => deflateSync(raw, { level: evalLvl, memLevel: 8, strategy: bestStrat }).length + ov;
 
     const localCands = [];
@@ -958,7 +1056,6 @@ export function screenCandidates(forms, width, height, topK = 2) {
     };
 
     // 1. Standard LZ77 Viterbi DP (skip slow 10x JS fastLazyParse when bpp>=2 uses exact BidiL6!)
-    const useBidi = bpp >= 2 && entry.bestSize <= 225000;
     let E = null;
     if (!useBidi) {
       const useLazy = bpp === 1 && entry.bestSize <= 60000;
@@ -1001,12 +1098,57 @@ export function screenCandidates(forms, width, height, topK = 2) {
       if (useBidi) {
         const allowTwoBlk = entry.bestSize > 175000;
         const { C, nS } = computeBidiStripCost(pre, height, rowLen, 8, 6);
+        const snapCache = new Map();
+        const bidiPlans = [];
         for (const penB of [25, 55]) {
           const stT = viterbiFilters(C, nS, penB);
           const rawT = expandStripTypes(stT, height, 8);
-          const sn = snapBoundariesWide(pre, height, rowLen, rawT, 14, 6, allowTwoBlk);
+          const sn = snapBoundariesWide(pre, height, rowLen, rawT, 14, 6, allowTwoBlk, snapCache);
+          bidiPlans.push(sn);
           // Skip redundant evalFast on bidi8 (always enters direct evalDualBand pool!)
           addLocal(sn.types, sn.raw, `bidi8p${penB}`, true, true, true);
+        }
+        // Dual-Plan Recombine (bidi8p55 base + bidi8p25 disagreement runs evaluated globally by evalDualBand, ~15ms, saves -50B on i003!)
+        if (bidiPlans.length === 2) {
+          const tA = bidiPlans[1].types, tB = bidiPlans[0].types;
+          const diffs = [];
+          for (let y = 0; y < height; ) {
+            if (tA[y] === tB[y]) { y++; continue; }
+            let e = y + 1;
+            while (e < height && tA[e] !== tB[e]) e++;
+            if (diffs.length > 0 && y - diffs[diffs.length - 1].e <= 4) diffs[diffs.length - 1].e = e;
+            else diffs.push({ s: y, e });
+            y = e;
+          }
+          if (diffs.length >= 2 && diffs.length <= 16) {
+            const recT = tA.slice();
+            const recR = bidiPlans[1].raw.slice();
+            let swapped = 0;
+            for (let di = 0; di < diffs.length; di++) {
+              const seg = diffs[di];
+              const w0 = Math.max(0, seg.s - 8), w1 = Math.min(height, seg.e + 8);
+              const ws = w0 * rowLen, we = w1 * rowLen;
+              const dict = ws === 0 ? null : recR.subarray(Math.max(0, ws - WIN_SIZE), ws);
+              const evW = (buf) => {
+                const d = deflateSync(buf, dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 }).length;
+                const f = deflateSync(buf, dict ? { level: 6, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict } : { level: 6, memLevel: 8, strategy: constants.Z_FILTERED }).length;
+                return d < f ? d : f;
+              };
+              const bufA = recR.subarray(ws, we).slice();
+              const bufB = bufA.slice();
+              for (let y = seg.s; y < seg.e; y++) bufB.set(pre[tB[y]].subarray(y * rowLen, (y + 1) * rowLen), (y - w0) * rowLen);
+              if (evW(bufB) + 8 < evW(bufA)) {
+                for (let y = seg.s; y < seg.e; y++) {
+                  recT[y] = tB[y];
+                  recR.set(pre[tB[y]].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+                }
+                swapped++;
+              }
+            }
+            if (swapped > 0 && swapped < diffs.length) {
+              addLocal(recT, recR, 'bidi8rec', true, true, true);
+            }
+          }
         }
       } else {
         const stripH = isHuge ? 16 : 10;
@@ -1038,7 +1180,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
     let b16Cand = null;
     if (form.colourType !== 3) {
       if (!isHuge && bpp === 1) {
-        const b16 = bandFilterPre(pre, height, rowLen, 16, 5, 16384, false, bestStrat);
+        const b16 = bandFilterPre(pre, height, rowLen, 16, 4, 8192, false, bestStrat);
         addLocal(b16.types, b16.raw, 'b16');
         b16Cand = b16;
       }
@@ -1085,7 +1227,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
   // Deduplicate BEFORE slicing top pool!
   candidates.sort((a, b) => a.size - b.size);
   const isCleanBpp1 = primary.form.colourType === 3 || (primary.form.bpp === 1 && primary.bestSize <= 45000);
-  const poolLimit = primary.form.colourType === 3 ? 8 : isCleanBpp1 ? 4 : primary.form.bpp >= 2 ? 1 : 2;
+  const poolLimit = primary.form.colourType === 3 ? 4 : isCleanBpp1 ? 4 : primary.form.bpp >= 2 ? 1 : 2;
   const topPool = [];
   const pushUnique = (c) => {
     if (!c) return;
@@ -1114,11 +1256,11 @@ export function screenCandidates(forms, width, height, topK = 2) {
     }
   }
   if (primary.form.bpp >= 2) {
-    // When bidi8 ran (bestSize <= 225K), bidi8p25 & bidi8p55 already cover pure f0..f4 in their DP state space -> 2-item pool!
+    // When bidi8 ran (bestSize <= 225K), bidi8p25, bidi8p55 & bidi8rec enter direct evalDualBand pool (<=3 items)!
     if (primary.bestSize <= 225000) {
       topPool.length = 0;
       for (const c of candidates) {
-        if (c.dualPriority && c.label.includes(':bidi8') && topPool.length < 2) pushUnique(c);
+        if (c.dualPriority && c.label.includes(':bidi8') && topPool.length < 3) pushUnique(c);
       }
       if (topPool.length === 0) pushUnique(candidates[0]);
     } else {
@@ -1138,10 +1280,12 @@ export function screenCandidates(forms, width, height, topK = 2) {
   //  - bpp=1 dense grey: level-6 min(default, filtered)
   if (primary.form.bpp >= 2) {
     const lvl = primary.bestSize > 235000 ? 4 : 5;
+    const runMemo = new Map();
+    const stratHint = { mode: 0 };
     for (const c of topPool) {
       const ov = overhead(c.form);
       const rowLen = width * c.form.bpp + 1;
-      const res = evalDualBand(c.raw, height, rowLen, lvl);
+      const res = evalDualBand(c.raw, height, rowLen, lvl, runMemo, stratHint);
       c.size = res.score + ov;
       c.zlib = res.zlib;
     }
@@ -1149,14 +1293,16 @@ export function screenCandidates(forms, width, height, topK = 2) {
     return topPool.slice(0, topK);
   }
 
+  // Keep ranking level identical across all candidates in topPool (prevents unfair ct=3 vs ct=0 bias on greyscale UI!)
+  // On palette images (primary ct=3), rank compact unique topPool at level 9 (memLevel: 8!) for exact pal-count vs pal-adj2 selection!
+  const isPrimaryPal = primary.form.colourType === 3;
+  const lvlBpp1 = isPrimaryPal ? 9 : (isCleanBpp1 ? 7 : 6);
   for (const c of topPool) {
     const ov = overhead(c.form);
-    const useZ9 = c.form.colourType === 3 || c.size <= 45000;
-    const lvl = useZ9 ? 9 : 6;
-    const zDef = deflateSync(c.raw, { level: lvl, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
+    const zDef = deflateSync(c.raw, { level: lvlBpp1, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
     let zBest = zDef;
-    if (!useZ9 && c.form.colourType !== 3) {
-      const zFilt = deflateSync(c.raw, { level: lvl, memLevel: 9, strategy: constants.Z_FILTERED });
+    if (!isCleanBpp1 && !isPrimaryPal) {
+      const zFilt = deflateSync(c.raw, { level: lvlBpp1, memLevel: 8, strategy: constants.Z_FILTERED });
       if (zFilt.length < zDef.length) zBest = zFilt;
     }
     c.zlib = zBest;

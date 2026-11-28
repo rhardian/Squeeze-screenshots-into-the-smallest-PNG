@@ -56,7 +56,7 @@ export function squeezePng(rgba, width, height) {
     const palOpt = isExactPalF0OrUp(cand);
     const z = optimalDeflateZlib(cand.raw, {
       iterations: isFlatPal ? 16 : 14,
-      maxBlocks: 40,
+      maxBlocks: 56,
       maxDepth: isFlatPal ? 384 : 320,
       rowStride,
       fullLenCap: 258,
@@ -114,7 +114,7 @@ export function squeezePng(rgba, width, height) {
   }
 
   if (bestZlib === null) {
-    bestZlib = deflateSync(winner.raw, { level: 9, memLevel: 9 });
+    bestZlib = deflateSync(winner.raw, { level: 9, memLevel: 8 });
   }
 
   return pngOfForm(width, height, winnerForm, bestZlib);

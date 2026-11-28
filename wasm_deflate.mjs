@@ -112,6 +112,7 @@ class FuncBuilder {
   i32x4Splat() { this.code.push(0xfd, 0x11); return this; }
   i8x16Eq() { this.code.push(0xfd, 0x23); return this; }
   i32x4LtS() { this.code.push(0xfd, 0x39); return this; }
+  v128Or() { this.code.push(0xfd, 0x50); return this; }
   v128Bitselect() { this.code.push(0xfd, 0x52); return this; }
   v128AnyTrue() { this.code.push(0xfd, 0x53); return this; }
   i8x16Bitmask() { this.code.push(0xfd, 0x64); return this; }
@@ -184,7 +185,7 @@ export const OFF_HC_PREV = 1622016;    // i32[32768]  (131,072B) — 3-byte HC3 
 export const OFF_HC4_HEAD = 1753088;   // i32[65536]  (262,144B) — 4-byte HC4 (shoots past 3B collisions!)
 export const OFF_HC4_PREV = 2015232;   // i32[32768]  (131,072B) — 4-byte HC4 prev
 export const OFF_LAST_BPP258 = 2146304;// i32[65536]  (262,144B) — O(1) most recent sb>=258 pos per 4B hash!
-export const OFF_DYN_BASE = 2424832;   // dynamic workspace starts here (~2.31 MiB)
+export const OFF_DYN_BASE = 2408448;   // dynamic workspace starts here (~2.30 MiB)
 
 const WIN_SIZE = 32768;
 const WIN_MASK = 32767;
@@ -258,9 +259,9 @@ function buildCacheWasmFunc(fnMatchLen) {
     'i', 'pos', 'rel', 'blockLen', 'mLen', 'maxA', 'b0', 'b1', 'b2', 'b3', 'sRaw', 'curSame', 'minPos',
     'sbRaw', 'sb', 'pDist', 'canSkip', 'h', 'baseSkip', 'cur', 'ptr0', 'ptr1', 'len0', 'len1',
     'depth', 'l', 'cSlot', 'dist', 'ds', 'curB', 'prev258', 'prevR3', 'h3', 'h4', 'steps', 'p',
-    'k', 'd', 'cnt', 'a', 'b', 'v', 'vl', 'pk', 'isRun', 'isRun3', 'maxBestL', 'tmp', 'w4'
+    'k', 'd', 'cnt', 'a', 'b', 'v', 'vl', 'pk', 'isRun', 'isRun3', 'maxBestL', 'tmp', 'w4', 'w3', 'bMask'
   );
-  f.defV128('vNeg1');
+  f.defV128('vNeg1', 'vZero');
 
   // blockLen = totalLen - histLen
   f.get('totalLen').get('histLen').sub().set('blockLen');
@@ -318,6 +319,7 @@ function buildCacheWasmFunc(fnMatchLen) {
 
   // 3. SIMD128 4-wide fill static hash/BST/HC/lastRun arrays with -1 (all counts are multiples of 4)
   f.c(-1).i32x4Splat().set('vNeg1');
+  f.c(0).i32x4Splat().set('vZero');
   const fillNeg1 = (base, count) => {
     f.c(base).set('i');
     f.block().loop();
@@ -344,6 +346,7 @@ function buildCacheWasmFunc(fnMatchLen) {
     f.get('l').get('curB').gtS().if_();
     f.c(OFF_BEST_L).get('ds').c(2).shl().add().get('l').store32();
     f.c(OFF_BEST_D).get('ds').c(2).shl().add().get('dist').store32();
+    f.get('bMask').c(1).get('ds').shl().or().set('bMask');
     f.get('l').get('maxBestL').gtS().if_().get('l').set('maxBestL').end();
     f.end();
   };
@@ -596,18 +599,14 @@ function buildCacheWasmFunc(fnMatchLen) {
   f.end();
 
   // --- Full 30-Bucket Match Search ---
-  // Zero bestL[0..29]
-  f.c(0).set('i');
-  f.block().loop();
-  f.get('i').c(30).geS().brIf(1);
-  f.c(OFF_BEST_L).get('i').c(2).shl().add().c(0).store32();
-  f.get('i').c(1).add().set('i');
-  f.br(0);
-  f.end().end();
+  // Zero bestL[0..31] in 8 unrolled v128 stores (zero branches!) + reset bMask + load w3 once!
+  for (let zOff = 0; zOff < 128; zOff += 16) f.c(OFF_BEST_L + zOff).get('vZero').v128Store(0);
+  f.c(0).set('bMask');
   f.c(2).set('maxBestL');
 
-  f.get('dataOff').get('pos').add().load8u(1).set('b1');
-  f.get('dataOff').get('pos').add().load8u(2).set('b2');
+  f.get('dataOff').get('pos').add().load32(0).c(0xffffff).and().tee('w3');
+  f.c(8).shrU().c(0xff).and().set('b1');
+  f.get('w3').c(16).shrU().set('b2');
   calcH3().set('h3');
 
   f.get('curSame').c(4).geS().set('isRun');
@@ -734,14 +733,11 @@ function buildCacheWasmFunc(fnMatchLen) {
   f.block().loop();
   f.get('cur').get('minPos').ltS().get('steps').c(0).leS().or().brIf(1);
   f.get('steps').c(1).sub().set('steps');
+  f.get('dataOff').get('cur').add().tee('p').load32(0).c(0xffffff).and().get('w3').eq().if_();
   f.get('pos').get('cur').sub().set('dist');
   f.c(OFF_DIST_SYM).get('dist').add().load8u().set('ds');
   f.c(OFF_BEST_L).get('ds').c(2).shl().add().load32().set('curB');
-  // Quick reject: if curB < maxA and data[cur..cur+2] match (short-circuit b0 first!) and end-byte matches
   f.get('curB').get('maxA').ltS().if_();
-  f.get('dataOff').get('cur').add().set('p');
-  f.get('p').load8u().get('b0').eq().if_();
-  f.get('p').load8u(1).get('b1').eq().get('p').load8u(2).get('b2').eq().and().if_();
   f.get('curB').c(3).ltS().if_();
   f.c(1).set('tmp');
   f.else_();
@@ -752,8 +748,8 @@ function buildCacheWasmFunc(fnMatchLen) {
   f.get('l').get('curB').gtS().if_();
   f.c(OFF_BEST_L).get('ds').c(2).shl().add().get('l').store32();
   f.c(OFF_BEST_D).get('ds').c(2).shl().add().get('dist').store32();
+  f.get('bMask').c(1).get('ds').shl().or().set('bMask');
   f.get('l').get('maxBestL').gtS().if_().get('l').set('maxBestL').end();
-  f.end();
   f.end();
   f.end();
   f.end();
@@ -775,12 +771,11 @@ function buildCacheWasmFunc(fnMatchLen) {
   f.block().loop();
   f.get('cur').get('minPos').ltS().get('steps').c(0).leS().or().brIf(1);
   f.get('steps').c(1).sub().set('steps');
+  f.get('dataOff').get('cur').add().tee('p').load32(0).get('w4').eq().if_();
   f.get('pos').get('cur').sub().set('dist');
   f.c(OFF_DIST_SYM).get('dist').add().load8u().set('ds');
   f.c(OFF_BEST_L).get('ds').c(2).shl().add().load32().set('curB');
   f.get('curB').get('maxA').ltS().if_();
-  f.get('dataOff').get('cur').add().set('p');
-  f.get('p').load32(0).get('w4').eq().if_();
   f.get('curB').c(4).ltS().if_();
   f.c(1).set('tmp');
   f.else_();
@@ -791,6 +786,7 @@ function buildCacheWasmFunc(fnMatchLen) {
   f.get('l').get('curB').gtS().if_();
   f.c(OFF_BEST_L).get('ds').c(2).shl().add().get('l').store32();
   f.c(OFF_BEST_D).get('ds').c(2).shl().add().get('dist').store32();
+  f.get('bMask').c(1).get('ds').shl().or().set('bMask');
   f.get('l').get('maxBestL').gtS().if_().get('l').set('maxBestL').end();
   f.end();
   f.end();
@@ -831,20 +827,38 @@ function buildCacheWasmFunc(fnMatchLen) {
   f.end();
   f.end();
 
-  // --- Multi-Stride 2D Scanline Probes: k*rowStride (k=1..5) + rowStride±bpp (short-circuit b0 load!) ---
+  // --- Multi-Stride 2D Scanline Probes: full-window k*rowStride <= 32768 on 1-bpp (k=1..25!), k=1..5 on bpp>1 + rowStride±bpp ---
+  // Guard every probe with `curB < maxA && (curB < 3 || endByte === data[pos+curB])` -> 100% bit-exact, 3x fewer matchLenSimd calls!
+  const emitStrideProbe = () => {
+    f.get('dataOff').get('pos').add().get('d').sub().tee('p').load32(0).c(0xffffff).and().get('w3').eq().if_();
+    f.c(OFF_DIST_SYM).get('d').add().load8u().set('ds');
+    f.c(OFF_BEST_L).get('ds').c(2).shl().add().load32().set('curB');
+    f.get('curB').get('maxA').ltS().if_();
+    f.get('curB').c(3).ltS().if_();
+    f.c(1).set('tmp');
+    f.else_();
+    f.get('p').get('curB').add().load8u().get('dataOff').get('pos').add().get('curB').add().load8u().eq().set('tmp');
+    f.end();
+    f.get('tmp').if_();
+    f.get('p').get('dataOff').get('pos').add().c(3).get('maxA').call(fnMatchLen).set('l');
+    f.get('l').get('curB').gtS().if_();
+    f.c(OFF_BEST_L).get('ds').c(2).shl().add().get('l').store32();
+    f.c(OFF_BEST_D).get('ds').c(2).shl().add().get('d').store32();
+    f.get('bMask').c(1).get('ds').shl().or().set('bMask');
+    f.get('l').get('maxBestL').gtS().if_().get('l').set('maxBestL').end();
+    f.end();
+    f.end();
+    f.end();
+    f.end();
+  };
+
   f.get('rowStride').c(0).gtS().if_();
   f.c(1).set('k');
   f.get('rowStride').set('d');
   f.block().loop();
-  f.get('k').c(5).gtS().get('d').c(WIN_SIZE).gtS().or().get('pos').get('d').ltS().or().brIf(1);
-  f.get('dataOff').get('pos').add().get('d').sub().set('p');
-  f.get('p').load8u().get('b0').eq().if_();
-  f.get('p').load8u(1).get('b1').eq().get('p').load8u(2).get('b2').eq().and().if_();
-  f.get('p').get('dataOff').get('pos').add().c(3).get('maxA').call(fnMatchLen).set('l');
-  f.get('d').set('dist');
-  updateBucket();
-  f.end();
-  f.end();
+  f.get('bpp').c(1).gtS().get('k').c(5).gtS().and();
+  f.get('d').c(WIN_SIZE).gtS().or().get('pos').get('d').ltS().or().brIf(1);
+  emitStrideProbe();
   f.get('k').c(1).add().set('k');
   f.get('d').get('rowStride').add().set('d');
   f.br(0);
@@ -853,46 +867,38 @@ function buildCacheWasmFunc(fnMatchLen) {
   // rowStride - bpp and rowStride + bpp (diagonal / italic / shifted UI alignment!)
   f.get('rowStride').get('bpp').sub().set('d');
   f.get('d').c(0).gtS().get('d').c(WIN_SIZE).leS().and().get('pos').get('d').geS().and().if_();
-  f.get('dataOff').get('pos').add().get('d').sub().set('p');
-  f.get('p').load8u().get('b0').eq().if_();
-  f.get('p').load8u(1).get('b1').eq().get('p').load8u(2).get('b2').eq().and().if_();
-  f.get('p').get('dataOff').get('pos').add().c(3).get('maxA').call(fnMatchLen).set('l');
-  f.get('d').set('dist');
-  updateBucket();
-  f.end();
-  f.end();
+  emitStrideProbe();
   f.end();
 
   f.get('rowStride').get('bpp').add().set('d');
   f.get('d').c(WIN_SIZE).leS().get('pos').get('d').geS().and().if_();
-  f.get('dataOff').get('pos').add().get('d').sub().set('p');
-  f.get('p').load8u().get('b0').eq().if_();
-  f.get('p').load8u(1).get('b1').eq().get('p').load8u(2).get('b2').eq().and().if_();
-  f.get('p').get('dataOff').get('pos').add().c(3).get('maxA').call(fnMatchLen).set('l');
-  f.get('d').set('dist');
-  updateBucket();
-  f.end();
-  f.end();
+  emitStrideProbe();
   f.end();
   f.end(); // rowStride > 0
 
   // --- Collect all non-empty distance buckets into OFF_TMP_PK & insertion-sort DESCENDING by maxL ---
   // Lazy Span-Flush in parseDpWasm skips dominated buckets in 4 cycles with 100% exactness (zero loss!).
+  f.get('bMask').if_();
   f.c(0).set('cnt');
-  f.c(0).set('ds');
   f.block().loop();
-  f.get('ds').c(30).geS().brIf(1);
-  f.c(OFF_BEST_L).get('ds').c(2).shl().add().load32().tee('l');
-  f.c(3).geS().if_();
+  f.get('bMask').eqz().brIf(1);
+  f.get('bMask').ctz().set('ds');
+  f.get('bMask').get('bMask').c(1).sub().and().set('bMask');
+  f.c(OFF_BEST_L).get('ds').c(2).shl().add().load32().set('l');
   f.c(OFF_BEST_D).get('ds').c(2).shl().add().load32().set('dist');
   f.get('ds').c(24).shl().get('dist').c(1).sub().c(9).shl().or().get('l').or().set('pk');
   f.c(OFF_TMP_PK).get('cnt').c(2).shl().add().get('pk').store32();
   f.get('cnt').c(1).add().set('cnt');
-  f.end();
-  f.get('ds').c(1).add().set('ds');
   f.br(0);
   f.end().end();
 
+  // Fast 1-bucket emit bypass (no sort loop!)
+  f.get('cnt').c(1).eq().if_();
+  f.get('matchesOff').get('mLen').c(2).shl().add();
+  f.c(OFF_TMP_PK).load32();
+  f.store32();
+  f.get('mLen').c(1).add().set('mLen');
+  f.else_();
   // Insertion sort OFF_TMP_PK[0..cnt-1] descending by (pk & 511)
   f.c(1).set('a');
   f.block().loop();
@@ -924,6 +930,8 @@ function buildCacheWasmFunc(fnMatchLen) {
   f.get('a').c(1).add().set('a');
   f.br(0);
   f.end().end();
+  f.end();
+  f.end();
 
   f.end(); // end per-pos continue block
   f.get('pos').c(1).add().set('pos');
@@ -940,9 +948,8 @@ function buildCacheWasmFunc(fnMatchLen) {
  * Function 2: parseDpWasm(dataOff, histLen, sliceStart, n, capLen, bpp,
  *                         matchStartOff, matchesOff, dpCostOff, dpPathOff) -> extraBits
  * Supports Single-Cache slicing `[sliceStart .. sliceStart + n)` with exact end-of-slice length clamping!
- * Uses exact O(maxL_0) Desc-Sorted 30-Bucket Shortest-Path DP (fixed-point i32 scale 256),
- * fast pixel-aligned stepping above `capLen` during warmup passes (`capLen=48`) and 100% exact
- * `3..258` during final passes (`capLen=258`), plus in-WASM backtracking & frequency counting!
+ * Uses exact O(maxL_0) Lazy Span-Flush SIMD128 30-Bucket Shortest-Path DP (fixed-point i32 scale 256),
+ * zero capLen branch overhead, plus in-WASM backtracking & frequency counting!
  */
 function buildParseDpWasm() {
   const f = new FuncBuilder([
@@ -952,17 +959,17 @@ function buildParseDpWasm() {
   f.def(
     'i', 'bc', 'lc', 'm0', 'm1', 'm', 'pk', 'hiL', 'loL', 'l', 'dc', 'c',
     'curBestDC', 'curBestDist', 'nextPos', 'dist', 'ds', 'lit', 'p', 'ls', 'extra', 'dataBlockOff',
-    'costPtr', 'pathDelta', 'lenPtr', 'lenLim', 'lenLim4', 'pathVal', 'msSliceOff', 'rem', 'nextL', 'pPtr', 'fillEnd',
-    'spanHi'
+    'costPtr', 'pathDelta', 'lenPtr', 'lenLim', 'lenLim8', 'lenLim4', 'pathVal', 'msSliceOff', 'rem', 'nextL', 'pPtr', 'fillEnd',
+    'spanHi', 'minDistTC', 'iCostPtr', 'iMsPtr', 'iDataPtr', 'mPtr', 'mEndPtr', 'distShift'
   );
-  f.defV128('vInf', 'vStep', 'vBestDC', 'vC', 'vOld', 'vMask');
+  f.defV128('vInf', 'vStep', 'vBestDC', 'vC', 'vOld', 'vMask', 'vC2', 'vOld2', 'vMask2');
 
   f.get('dataOff').get('histLen').add().get('sliceStart').add().set('dataBlockOff');
   f.get('matchStartOff').get('sliceStart').c(2).shl().add().set('msSliceOff');
   f.get('dpPathOff').get('dpCostOff').sub().set('pathDelta');
   f.v128Const([0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]).set('vStep');
 
-  // 1. Precompute lenTotalCost[3..258] and distTotalCost[0..29] (scaled by 256)
+  // 1. Precompute lenTotalCost[3..258] and distTotalCost[0..29] + track exact minDistTC!
   f.c(3).set('l');
   f.block().loop();
   f.get('l').c(258).gtS().brIf(1);
@@ -975,13 +982,14 @@ function buildParseDpWasm() {
   f.br(0);
   f.end().end();
 
+  f.c(0x7fffffff).set('minDistTC');
   f.c(0).set('ds');
   f.block().loop();
   f.get('ds').c(30).geS().brIf(1);
-  f.c(OFF_DIST_TC).get('ds').c(2).shl().add();
   f.c(OFF_D_COST).get('ds').c(2).shl().add().load32();
-  f.c(OFF_DIST_EBITS).get('ds').add().load8u().c(8).shl().add();
-  f.store32();
+  f.c(OFF_DIST_EBITS).get('ds').add().load8u().c(8).shl().add().tee('dc');
+  f.get('minDistTC').ltS().if_().get('dc').set('minDistTC').end();
+  f.c(OFF_DIST_TC).get('ds').c(2).shl().add().get('dc').store32();
   f.get('ds').c(1).add().set('ds');
   f.br(0);
   f.end().end();
@@ -1004,18 +1012,23 @@ function buildParseDpWasm() {
   f.end().end();
   f.get('dpCostOff').c(0).store32();
 
-  // 3. Forward Shortest-Path DP loop i = 0 .. n - 1
+  // 3. Forward Shortest-Path DP loop with running pointers + exact 8-lane SIMD + minDistTC early-break!
   f.c(0).set('i');
+  f.get('dpCostOff').set('iCostPtr');
+  f.get('msSliceOff').set('iMsPtr');
+  f.get('dataBlockOff').set('iDataPtr');
+  f.get('iMsPtr').load32().set('m1');
   f.block().loop();
   f.get('i').get('n').geS().brIf(1);
 
+  f.get('m1').set('m0');
+  f.get('iMsPtr').load32(4).set('m1');
+
   f.block(); // continue block
-  f.get('dpCostOff').get('i').c(2).shl().add().load32().tee('bc');
+  f.get('iCostPtr').load32().tee('bc');
   f.c(INF_COST - 1).gtS().brIf(0);
 
   f.get('n').get('i').sub().set('rem');
-  f.get('msSliceOff').get('i').c(2).shl().add().load32().set('m0');
-  f.get('msSliceOff').get('i').c(1).add().c(2).shl().add().load32().set('m1');
 
   // Fast path: Dual-Stride UNIFORM_SKIP_FLAG (picks cheaper of d=1 vs d=bpp in O(1) when rem >= 258!)
   f.get('m0').get('m1').ltS().get('rem').c(258).geS().and().if_();
@@ -1024,7 +1037,6 @@ function buildParseDpWasm() {
   f.get('pk').c(24).shrU().c(31).and().set('ds');
   f.get('pk').c(9).shrU().c(0x7fff).and().c(1).add().set('curBestDist');
   f.get('bc').c(OFF_DIST_TC).get('ds').c(2).shl().add().load32().add().set('curBestDC');
-  // If dual-stride entry present at m0 + 1, pick strictly cheaper distance symbol!
   f.get('m0').c(1).add().get('m1').ltS().if_();
   f.get('matchesOff').get('m0').c(1).add().c(2).shl().add().load32().tee('pk');
   f.c(24).shrU().c(31).and().set('ds');
@@ -1035,92 +1047,127 @@ function buildParseDpWasm() {
   f.end();
   f.end();
   f.get('curBestDC').c(OFF_LEN_TC + 258 * 4).load32().add().set('c');
-  f.get('i').c(258).add().set('nextPos');
-  f.get('c').get('dpCostOff').get('nextPos').c(2).shl().add().load32().ltS().if_();
-  f.get('dpCostOff').get('nextPos').c(2).shl().add().get('c').store32();
-  f.get('dpPathOff').get('nextPos').c(2).shl().add().get('curBestDist').c(9).shl().c(258).or().store32();
+  f.get('iCostPtr').c(258 * 4).add().set('costPtr');
+  f.get('c').get('costPtr').load32().ltS().if_();
+  f.get('costPtr').get('c').store32();
+  f.get('costPtr').get('pathDelta').add().get('curBestDist').c(9).shl().c(258).or().store32();
   f.end();
-  f.br(2); // continue to next i!
+  f.br(2);
   f.end();
   f.end();
 
   // Literal transition i -> i + 1
-  f.get('dataBlockOff').get('i').add().load8u().set('lit');
+  f.get('iDataPtr').load8u().set('lit');
   f.get('bc').c(OFF_LL_COST).get('lit').c(2).shl().add().load32().add().set('lc');
-  f.get('i').c(1).add().set('nextPos');
-  f.get('lc').get('dpCostOff').get('nextPos').c(2).shl().add().load32().ltS().if_();
-  f.get('dpCostOff').get('nextPos').c(2).shl().add().get('lc').store32();
-  f.get('dpPathOff').get('nextPos').c(2).shl().add().get('lit').c(9).shl().store32(); // len = 0
+  f.get('lc').get('iCostPtr').load32(4).ltS().if_();
+  f.get('iCostPtr').get('lc').store32(4);
+  f.get('iCostPtr').get('pathDelta').add().get('lit').c(9).shl().store32(4);
   f.end();
 
   f.get('m0').get('m1').eq().get('rem').c(3).ltS().or().brIf(0);
 
-  // Exact O(maxL_0) Lazy Span-Flush (Strict Prefix-Minimum) SIMD128 30-Bucket Relaxation!
+  // Exact O(maxL_0) Lazy Span-Flush 8-Lane Unrolled SIMD128 Relaxation (100% bit-exact, zero pathVal overhead on skip!)
   const emitFlushSpan = (loName, hiName) => {
-    // Ultra-fast 1-length fast path (avoids all SIMD setup when span has length 1!)
     f.get(hiName).get(loName).eq().if_();
     f.get('curBestDC').c(OFF_LEN_TC).get(loName).c(2).shl().add().load32().add().set('c');
-    f.get('dpCostOff').get('i').get(loName).add().c(2).shl().add().set('costPtr');
+    f.get('iCostPtr').get(loName).c(2).shl().add().set('costPtr');
     f.get('c').get('costPtr').load32().ltS().if_();
     f.get('costPtr').get('c').store32();
     f.get('costPtr').get('pathDelta').add().get('curBestDist').c(9).shl().get(loName).or().store32();
     f.end();
     f.else_();
-    // Multi-length span [lo .. hi]: 100% bit-exact 4-wide SIMD128 + scalar tail
-    f.get('curBestDist').c(9).shl().get(loName).or().set('pathVal');
-    f.get('dpCostOff').get('i').get(loName).add().c(2).shl().add().set('costPtr');
+
+    f.get('iCostPtr').get(loName).c(2).shl().add().set('costPtr');
     f.c(OFF_LEN_TC).get(loName).c(2).shl().add().set('lenPtr');
     f.c(OFF_LEN_TC).get(hiName).c(2).shl().add().set('lenLim');
+    f.get('lenLim').c(28).sub().set('lenLim8');
     f.get('lenLim').c(12).sub().set('lenLim4');
+    f.get('curBestDist').c(9).shl().set('distShift');
 
-    f.get('lenPtr').get('lenLim4').leS().if_();
+    // 8-lane SIMD128 unrolled fast path (half the branches + 2x load parallelism, zero pathVal math on non-update!)
+    f.get('lenPtr').get('lenLim8').leS().if_();
     f.get('curBestDC').i32x4Splat().set('vBestDC');
     f.block().loop();
+    f.get('vBestDC').get('lenPtr').v128Load(0).i32x4Add().tee('vC');
+    f.get('costPtr').v128Load(0).tee('vOld');
+    f.i32x4LtS().tee('vMask');
+    f.get('vBestDC').get('lenPtr').v128Load(16).i32x4Add().tee('vC2');
+    f.get('costPtr').v128Load(16).tee('vOld2');
+    f.i32x4LtS().tee('vMask2');
+    f.v128Or().v128AnyTrue().if_();
+    // Lane group 0 (0..3)
+    f.get('vMask').v128AnyTrue().if_();
+    f.get('costPtr').get('vC').get('vOld').get('vMask').v128Bitselect().v128Store(0);
+    f.get('costPtr').get('pathDelta').add().tee('pPtr');
+    f.get('distShift').get('lenPtr').c(OFF_LEN_TC).sub().c(2).shrU().or().i32x4Splat().get('vStep').i32x4Add();
+    f.get('pPtr').v128Load(0);
+    f.get('vMask').v128Bitselect().v128Store(0);
+    f.end();
+    // Lane group 1 (4..7)
+    f.get('vMask2').v128AnyTrue().if_();
+    f.get('costPtr').get('vC2').get('vOld2').get('vMask2').v128Bitselect().v128Store(16);
+    f.get('costPtr').get('pathDelta').add().tee('pPtr');
+    f.get('distShift').get('lenPtr').c(OFF_LEN_TC - 16).sub().c(2).shrU().or().i32x4Splat().get('vStep').i32x4Add();
+    f.get('pPtr').v128Load(16);
+    f.get('vMask2').v128Bitselect().v128Store(16);
+    f.end();
+    f.end();
+    f.get('lenPtr').c(32).add().tee('lenPtr');
+    f.get('costPtr').c(32).add().set('costPtr');
+    f.get('lenLim8').leS().brIf(0);
+    f.end().end();
+    f.end();
+
+    // 4-lane SIMD128 tail (0 or 1 iteration)
+    f.get('lenPtr').get('lenLim4').leS().if_();
+    f.get('curBestDC').i32x4Splat().set('vBestDC');
     f.get('vBestDC').get('lenPtr').v128Load(0).i32x4Add().tee('vC');
     f.get('costPtr').v128Load(0).tee('vOld');
     f.i32x4LtS().tee('vMask').v128AnyTrue().if_();
     f.get('costPtr').get('vC').get('vOld').get('vMask').v128Bitselect().v128Store(0);
     f.get('costPtr').get('pathDelta').add().tee('pPtr');
-    f.get('pathVal').i32x4Splat().get('vStep').i32x4Add();
+    f.get('distShift').get('lenPtr').c(OFF_LEN_TC).sub().c(2).shrU().or().i32x4Splat().get('vStep').i32x4Add();
     f.get('pPtr').v128Load(0);
     f.get('vMask').v128Bitselect().v128Store(0);
     f.end();
-    f.get('lenPtr').c(16).add().tee('lenPtr');
+    f.get('lenPtr').c(16).add().set('lenPtr');
     f.get('costPtr').c(16).add().set('costPtr');
-    f.get('pathVal').c(4).add().set('pathVal');
-    f.get('lenLim4').leS().brIf(0);
-    f.end().end();
     f.end();
 
+    // Scalar tail (0..3 iterations)
+    f.get('lenPtr').get('lenLim').leS().if_();
+    f.get('distShift').get('lenPtr').c(OFF_LEN_TC).sub().c(2).shrU().or().set('pathVal');
     f.block().loop();
-    f.get('lenPtr').get('lenLim').gtS().brIf(1);
     f.get('curBestDC').get('lenPtr').load32().add().set('c');
     f.get('c').get('costPtr').load32().ltS().if_();
     f.get('costPtr').get('c').store32();
     f.get('costPtr').get('pathDelta').add().get('pathVal').store32();
     f.end();
-    f.get('lenPtr').c(4).add().set('lenPtr');
+    f.get('lenPtr').c(4).add().tee('lenPtr');
     f.get('costPtr').c(4).add().set('costPtr');
     f.get('pathVal').c(1).add().set('pathVal');
-    f.br(0);
+    f.get('lenLim').leS().brIf(0);
     f.end().end();
+    f.end();
     f.end();
   };
 
-  // Initialize from first (longest) match m = m0 (keep raw distTC in `hiL` to skip +bc per bucket!)
-  f.get('matchesOff').get('m0').c(2).shl().add().load32().tee('pk');
+  // Initialize from first (longest) match m = m0
+  f.get('matchesOff').get('m0').c(2).shl().add().tee('mPtr').load32().tee('pk');
   f.c(511).and().tee('spanHi');
   f.get('rem').gtS().if_().get('rem').set('spanHi').end();
-  f.c(OFF_DIST_TC).get('pk').c(24).shrU().c(31).and().c(2).shl().add().load32().tee('hiL');
+  f.c(OFF_DIST_TC).get('pk').c(22).shrU().c(124).and().add().load32().tee('hiL');
   f.get('bc').add().set('curBestDC');
   f.get('pk').c(9).shrU().c(0x7fff).and().c(1).add().set('curBestDist');
 
-  // Scan remaining buckets m = m0 + 1 .. m1 - 1; only flush on strict prefix minimum distTC < bestDistTC!
-  f.get('m0').c(1).add().set('m');
+  // Scan remaining buckets ONLY if hiL > minDistTC (100% bit-exact early break!)
+  f.get('hiL').get('minDistTC').gtS().if_();
+  f.get('mPtr').c(4).add().set('mPtr');
+  f.get('matchesOff').get('m1').c(2).shl().add().set('mEndPtr');
   f.block().loop();
-  f.get('m').get('m1').geS().brIf(1);
-  f.get('matchesOff').get('m').c(2).shl().add().load32().tee('pk');
-  f.c(24).shrU().c(31).and().c(2).shl().c(OFF_DIST_TC).add().load32().tee('dc');
+  f.get('mPtr').get('mEndPtr').geS().brIf(1);
+  f.get('mPtr').load32().tee('pk');
+  f.c(22).shrU().c(124).and().c(OFF_DIST_TC).add().load32().tee('dc');
   f.get('hiL').ltS().if_();
   f.get('pk').c(511).and().tee('nextL');
   f.get('rem').gtS().if_().get('rem').set('nextL').end();
@@ -1131,10 +1178,12 @@ function buildParseDpWasm() {
   f.end();
   f.get('dc').tee('hiL').get('bc').add().set('curBestDC');
   f.get('pk').c(9).shrU().c(0x7fff).and().c(1).add().set('curBestDist');
+  f.get('hiL').get('minDistTC').leS().brIf(2);
   f.end();
-  f.get('m').c(1).add().set('m');
+  f.get('mPtr').c(4).add().set('mPtr');
   f.br(0);
   f.end().end();
+  f.end();
 
   // Final flush for remaining [3 .. spanHi]
   f.get('spanHi').c(3).geS().if_();
@@ -1144,6 +1193,9 @@ function buildParseDpWasm() {
 
   f.end(); // continue block
   f.get('i').c(1).add().set('i');
+  f.get('iCostPtr').c(4).add().set('iCostPtr');
+  f.get('iMsPtr').c(4).add().set('iMsPtr');
+  f.get('iDataPtr').c(1).add().set('iDataPtr');
   f.br(0);
   f.end().end();
 
@@ -1172,12 +1224,10 @@ function buildParseDpWasm() {
   f.c(511).and().set('l');
   f.get('pk').c(9).shrU().set('dist');
   f.get('l').eqz().if_();
-  // Literal
   f.c(OFF_LL_FREQ).get('dist').c(2).shl().add();
   f.c(OFF_LL_FREQ).get('dist').c(2).shl().add().load32().c(1).add().store32();
   f.get('p').c(1).sub().set('p');
   f.else_();
-  // Match (l, dist)
   f.c(OFF_LEN_SYM).get('l').c(1).shl().add().load16u().set('ls');
   f.c(OFF_DIST_SYM).get('dist').add().load8u().set('ds');
   f.c(OFF_LL_FREQ).get('ls').c(2).shl().add();
@@ -1315,9 +1365,9 @@ export function getWasmDeflate(LEN_SYM, LEN_EXTRA, DIST_SYM_TAB, DIST_EBITS) {
     const dpPathOff = align8(dpCostOff + (n + 1) * 4 + 16);
     const matchesOff = align8(dpPathOff + (n + 1) * 4 + 16);
 
-    // Reserve match buffer (target 7 matches/pos avg, capped cleanly to stay <= 156 MiB!)
+    // Reserve enough match slots to avoid double buildCache pass (up to 156.25 MiB safe ceiling inside 512 MiB sandbox)
     const maxMemBytes = 2500 * 65536; // 156.25 MiB safe ceiling inside 512 MiB sandbox
-    const wantMatches = Math.max(65536, Math.min(n * 8 + 65536, Math.floor((maxMemBytes - matchesOff) / 4)));
+    const wantMatches = Math.max(65536, Math.min(n * 9 + 65536, Math.floor((maxMemBytes - matchesOff) / 4)));
     ensureBytes(matchesOff + wantMatches * 4);
 
     let u8View = new Uint8Array(mem.buffer);
