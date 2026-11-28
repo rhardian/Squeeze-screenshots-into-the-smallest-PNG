@@ -52,8 +52,8 @@ export function squeezePng(rgba, width, height) {
   const runOpt = (cand) => {
     const bpp = cand.form.bpp;
     const rowStride = width * bpp + 1;
-    const isFlatPal = cand.form.colourType === 3;
-    const palOpt = isExactPalF0OrUp(cand);
+    const isFlatPal = cand.form.colourType === 3 && cand.form.tag !== 'pal-ramp';
+    const palOpt = isFlatPal ? isExactPalF0OrUp(cand) : null;
     const z = optimalDeflateZlib(cand.raw, {
       iterations: isFlatPal ? 16 : 14,
       maxBlocks: 56,
@@ -73,7 +73,7 @@ export function squeezePng(rgba, width, height) {
 
   // On flat palette images, Dual-Plan 16-Row Recombination (:rec16, exact f0 vs SmartUp per 16-row strip)
   // dominates pure :f0 while preserving 100% exact post-parse palette optimization (never override multi-filter vit/snap winners!).
-  if (winner.form.colourType === 3 && top.length >= 2) {
+  if (winner.form.colourType === 3 && winner.form.tag !== 'pal-ramp' && top.length >= 2) {
     if (winner.label.endsWith(':f0')) {
       const alt = top.slice(1).find((c) => c.size <= top[0].size * 1.009 && c.label.endsWith(':rec16'))
         || top.slice(1).find((c) => c.size <= top[0].size * 1.009 && c.label.endsWith(':smartUp'))

@@ -731,6 +731,425 @@ function polishTransitionsL6(pre, height, rowLen, typesIn, rawIn) {
   return flips > 0 ? { types, raw } : null;
 }
 
+/**
+ * Automatic Multi-Ramp Shadow-PLTE for 8-bit greyscale screenshots (`ct=0` with `< 256` unique shades):
+ * Detects high-contrast M=4 linear anti-aliased text ramps `(bg -> c1 -> c2 -> c3 -> fg)` and duplicates
+ * each ramp into a contiguous step-1 block `[b .. b+4]` in spare palette slots while preserving smooth
+ * continuous greyscale ranges for wallpapers/gradients. Every glyph across every text color/zebra stripe
+ * then collapses to identical `±1..±4` predictive residuals (`Sub`/`Up`/`Paeth`), while pure `Filter 0`
+ * rows revert cleanly to the un-split base palette.
+ */
+function detectGreyRamps(grey, width, height) {
+  const hist = new Int32Array(256);
+  const transV = Array.from({ length: 256 }, () => new Int32Array(256));
+  const transH = Array.from({ length: 256 }, () => new Int32Array(256));
+  const selfH = new Int32Array(256);
+  const selfV = new Int32Array(256);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const c = grey[row + x];
+      hist[c]++;
+      if (x > 0) {
+        const l = grey[row + x - 1];
+        if (l === c) selfH[c]++;
+        else { transH[l][c]++; transH[c][l]++; }
+      }
+      if (y > 0) {
+        const u = grey[row - width + x];
+        if (u === c) selfV[c]++;
+        else { transV[u][c]++; transV[c][u]++; }
+      }
+    }
+  }
+  let uniqueCnt = 0;
+  for (let v = 0; v < 256; v++) if (hist[v] > 0) uniqueCnt++;
+  const freeSlots = 256 - uniqueCnt;
+  if (freeSlots < 5) return { ramps: [], hist, freeSlots };
+
+  const bgs = [];
+  for (let v = 0; v < 256; v++) {
+    if (hist[v] >= 3000 && (selfH[v] + selfV[v]) >= hist[v] * 1.15) bgs.push(v);
+  }
+  bgs.sort((a, b) => hist[b] - hist[a]);
+
+  const candRamps = [];
+  for (let bi = 0; bi < bgs.length && bi < 12; bi++) {
+    const bg = bgs[bi];
+    for (let fg = 0; fg < 256; fg++) {
+      if (Math.abs(fg - bg) < 56 || hist[fg] < 200) continue;
+      const step = (fg - bg) / 4;
+      const cols = [bg, -1, -1, -1, fg];
+      let valid = true;
+      for (let k = 1; k <= 3; k++) {
+        const exact = bg + k * step;
+        let cands;
+        if (Number.isInteger(exact)) {
+          cands = [exact];
+        } else {
+          const fl = Math.floor(exact), cl = Math.ceil(exact);
+          cands = [fl, cl];
+          if (Math.abs(exact - Math.round(exact)) >= 0.2) {
+            if (cl + 1 <= 255) cands.push(cl + 1);
+            if (fl - 1 >= 0) cands.push(fl - 1);
+          }
+        }
+        let bestV = -1, bestScore = -1;
+        for (let ci = 0; ci < cands.length; ci++) {
+          const vv = cands[ci];
+          if (vv < 0 || vv > 255 || hist[vv] === 0 || vv === bg || vv === fg) continue;
+          const tr = transV[vv][bg] + transV[vv][fg] + transH[vv][bg] + transH[vv][fg];
+          const distPen = Math.abs(vv - exact) <= 0.76 ? (1 + 0.3 * Math.abs(vv - exact)) : 4.0;
+          const sc = tr / distPen;
+          if (sc > bestScore) { bestScore = sc; bestV = vv; }
+        }
+        if (bestV < 0 || bestScore < 10) { valid = false; break; }
+        cols[k] = bestV;
+      }
+      if (!valid || new Set(cols).size !== 5) continue;
+
+      let traffic = 0, interTraffic = 0, activeMids = 0;
+      for (let a = 0; a < 5; a++) {
+        for (let b = a + 1; b < 5; b++) {
+          const u = cols[a], v = cols[b];
+          if (Math.abs(u - v) >= 12) {
+            const tv = transV[u][v], th = transH[u][v];
+            traffic += tv * 1.5 + th;
+            if ((a >= 1 && a <= 3) || (b >= 1 && b <= 3)) interTraffic += tv + th;
+          }
+        }
+      }
+      for (let k = 1; k <= 3; k++) {
+        const m = cols[k];
+        if (transV[m][bg] + transH[m][bg] + transV[m][fg] + transH[m][fg] >= 25) activeMids++;
+      }
+      if (traffic >= 3000 && interTraffic >= 1000 && activeMids >= 2) {
+        candRamps.push({ bg, fg, cols, traffic: Math.round(traffic), interTraffic });
+      }
+    }
+  }
+  candRamps.sort((a, b) => b.traffic - a.traffic);
+
+  const picked = [];
+  const maxRamps = Math.min(4, Math.floor(freeSlots / 5));
+  for (let i = 0; i < candRamps.length && picked.length < maxRamps; i++) {
+    const r = candRamps[i];
+    if (picked.length > 0 && r.traffic < picked[0].traffic * 0.12 && r.traffic < 6000) continue;
+    let dup = false, sameBgCnt = 0;
+    for (let j = 0; j < picked.length; j++) {
+      const p = picked[j];
+      if (p.bg === r.bg) sameBgCnt++;
+      if ((p.bg === r.bg && p.fg === r.fg) || (p.bg === r.fg && p.fg === r.bg)) { dup = true; break; }
+      let sharedMid = 0;
+      for (let k = 1; k <= 3; k++) if (p.cols.includes(r.cols[k])) sharedMid++;
+      if ((p.bg === r.bg && sharedMid >= 1) || sharedMid >= 2) { dup = true; break; }
+    }
+    if (!dup && sameBgCnt < 2) picked.push(r);
+  }
+  return { ramps: picked, hist, freeSlots };
+}
+
+function buildShadowRampSamples(grey, width, height, ramps, hist, freeSlots) {
+  const n = width * height;
+  const nRamps = ramps.length;
+  const neededFree = nRamps * 5;
+  if (neededFree > freeSlots) return null;
+
+  const used = [];
+  for (let v = 0; v < 256; v++) if (hist[v] > 0) used.push(v);
+  let slack = freeSlots - neededFree;
+  const baseMap = new Uint8Array(256);
+  const plteBuf = new Uint8Array(256 * 3);
+  let nxt = neededFree;
+  for (let i = 0; i < used.length; i++) {
+    const v = used[i];
+    if (i > 0) {
+      const gap = v - used[i - 1] - 1;
+      if (gap > 0 && gap <= 3 && gap <= slack) {
+        for (let g = 1; g <= gap; g++) {
+          const fill = used[i - 1] + g;
+          plteBuf[nxt * 3] = plteBuf[nxt * 3 + 1] = plteBuf[nxt * 3 + 2] = fill;
+          nxt++;
+        }
+        slack -= gap;
+      }
+    }
+    baseMap[v] = nxt;
+    plteBuf[nxt * 3] = plteBuf[nxt * 3 + 1] = plteBuf[nxt * 3 + 2] = v;
+    nxt++;
+  }
+
+  const rampMaps = ramps.map((r, ri) => {
+    const baseSlot = ri * 5;
+    const mp = new Int16Array(256).fill(-1);
+    for (let k = 0; k < 5; k++) {
+      const v = r.cols[k];
+      mp[v] = baseSlot + k;
+      plteBuf[(baseSlot + k) * 3] = plteBuf[(baseSlot + k) * 3 + 1] = plteBuf[(baseSlot + k) * 3 + 2] = v;
+    }
+    return { ...r, baseSlot, mp };
+  });
+
+  const idx = new Uint8Array(n);
+  const costLut = new Float64Array(129);
+  for (let d = 1; d <= 128; d++) costLut[d] = 1 + Math.log2(d + 1);
+  const costD = (a, b) => {
+    let d = (a - b) & 255;
+    if (d > 128) d = 256 - d;
+    return costLut[d];
+  };
+
+  if (nRamps === 1) {
+    const mp = rampMaps[0].mp;
+    for (let i = 0; i < n; i++) idx[i] = baseMap[grey[i]];
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      for (let x = 0; x < width; x++) {
+        const i = row + x, g = grey[i];
+        if (mp[g] < 0) continue;
+        let sm = 0, sn = 0;
+        if (x > 0) { const nb = grey[i - 1]; if (mp[nb] >= 0) sn++; else if (Math.abs(nb - g) <= 6) sm++; }
+        if (x + 1 < width) { const nb = grey[i + 1]; if (mp[nb] >= 0) sn++; else if (Math.abs(nb - g) <= 6) sm++; }
+        if (y > 0) { const nb = grey[i - width]; if (mp[nb] >= 0) sn++; else if (Math.abs(nb - g) <= 6) sm++; }
+        if (y + 1 < height) { const nb = grey[i + width]; if (mp[nb] >= 0) sn++; else if (Math.abs(nb - g) <= 6) sm++; }
+        if (sm === 0 && sn >= 2) idx[i] = mp[g];
+      }
+    }
+    for (let pass = 0; pass < 4; pass++) {
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        for (let x = 0; x < width; x++) {
+          const i = row + x, g = grey[i], sg = mp[g];
+          if (sg < 0) continue;
+          const bg = baseMap[g];
+          let c0 = 0, c1 = 0;
+          if (x > 0) { const nb = idx[i - 1]; c0 += costD(bg, nb); c1 += costD(sg, nb); }
+          if (x + 1 < width) { const nb = idx[i + 1]; c0 += costD(bg, nb); c1 += costD(sg, nb); }
+          if (y > 0) { const nb = idx[i - width]; c0 += 1.5 * costD(bg, nb); c1 += 1.5 * costD(sg, nb); }
+          if (y + 1 < height) { const nb = idx[i + width]; c0 += 1.5 * costD(bg, nb); c1 += 1.5 * costD(sg, nb); }
+          idx[i] = c1 < c0 ? sg : bg;
+        }
+      }
+    }
+  } else {
+    const midFreq = new Uint8Array(256);
+    for (let ri = 0; ri < nRamps; ri++) for (let k = 1; k <= 3; k++) midFreq[rampMaps[ri].cols[k]]++;
+    const witness = Array.from({ length: nRamps }, () => new Uint8Array(n));
+    for (let ri = 0; ri < nRamps; ri++) {
+      const mp = rampMaps[ri].mp, bg = rampMaps[ri].bg, wArr = witness[ri];
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        for (let x = 0; x < width; x++) {
+          const i = row + x, g = grey[i], sl = mp[g];
+          if (sl < 0 || g === bg) continue;
+          let touchBg = 0, touchRamp = 0, smoothOut = 0;
+          if (x > 0) { const nb = grey[i - 1]; if (nb === bg) touchBg++; else if (mp[nb] >= 0 && nb !== g) touchRamp++; else if (mp[nb] < 0 && Math.abs(nb - g) <= 4) smoothOut++; }
+          if (x + 1 < width) { const nb = grey[i + 1]; if (nb === bg) touchBg++; else if (mp[nb] >= 0 && nb !== g) touchRamp++; else if (mp[nb] < 0 && Math.abs(nb - g) <= 4) smoothOut++; }
+          if (y > 0) { const nb = grey[i - width]; if (nb === bg) touchBg++; else if (mp[nb] >= 0 && nb !== g) touchRamp++; else if (mp[nb] < 0 && Math.abs(nb - g) <= 4) smoothOut++; }
+          if (y + 1 < height) { const nb = grey[i + width]; if (nb === bg) touchBg++; else if (mp[nb] >= 0 && nb !== g) touchRamp++; else if (mp[nb] < 0 && Math.abs(nb - g) <= 4) smoothOut++; }
+          if (smoothOut === 0 && (touchBg > 0 || touchRamp > 0)) {
+            const k = sl % 5;
+            wArr[i] = (k >= 1 && k <= 3) ? (midFreq[g] === 1 ? 8 : 3) : (touchBg > 0 ? 2 : 1);
+          }
+        }
+      }
+    }
+
+    const scores = Array.from({ length: nRamps }, () => new Int32Array(n));
+    const tmp = new Int32Array(n);
+    const rx = 14, ry = 20;
+    for (let ri = 0; ri < nRamps; ri++) {
+      const src = witness[ri], dst = scores[ri];
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        let s = 0;
+        for (let x = 0; x <= Math.min(width - 1, rx); x++) s += src[row + x];
+        for (let x = 0; x < width; x++) {
+          tmp[row + x] = s;
+          if (x + rx + 1 < width) s += src[row + x + rx + 1];
+          if (x - rx >= 0) s -= src[row + x - rx];
+        }
+      }
+      for (let x = 0; x < width; x++) {
+        let s = 0;
+        for (let y = 0; y <= Math.min(height - 1, ry); y++) s += tmp[y * width + x];
+        for (let y = 0; y < height; y++) {
+          dst[y * width + x] = s;
+          if (y + ry + 1 < height) s += tmp[(y + ry + 1) * width + x];
+          if (y - ry >= 0) s -= tmp[(y - ry) * width + x];
+        }
+      }
+    }
+
+    const owner = new Int8Array(n).fill(-1);
+    for (let i = 0; i < n; i++) {
+      const g = grey[i];
+      let bestRi = -1, bestSc = 0;
+      for (let ri = 0; ri < nRamps; ri++) {
+        if (rampMaps[ri].mp[g] >= 0 && scores[ri][i] > bestSc) {
+          bestSc = scores[ri][i]; bestRi = ri;
+        }
+      }
+      if (bestRi >= 0) owner[i] = bestRi;
+    }
+
+    const isBgColor = new Uint8Array(256);
+    for (let ri = 0; ri < nRamps; ri++) isBgColor[rampMaps[ri].bg] = 1;
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      for (let x = 0; x < width; ) {
+        const g = grey[row + x];
+        if (!isBgColor[g]) { x++; continue; }
+        let e = x + 1;
+        while (e < width && grey[row + e] === g) e++;
+        if (e - x >= 4) {
+          let cur = -1;
+          for (let px = x; px < e; px++) {
+            if (owner[row + px] >= 0) cur = owner[row + px];
+            else if (cur >= 0 && rampMaps[cur].mp[g] >= 0) owner[row + px] = cur;
+          }
+          cur = -1;
+          for (let px = e - 1; px >= x; px--) {
+            if (owner[row + px] >= 0) cur = owner[row + px];
+            else if (cur >= 0 && rampMaps[cur].mp[g] >= 0) owner[row + px] = cur;
+          }
+        }
+        x = e;
+      }
+    }
+    for (let x = 0; x < width; x++) {
+      for (let y = 0; y < height; ) {
+        const g = grey[y * width + x];
+        if (!isBgColor[g]) { y++; continue; }
+        let e = y + 1;
+        while (e < height && grey[e * width + x] === g) e++;
+        if (e - y >= 4) {
+          let cur = -1;
+          for (let py = y; py < e; py++) {
+            const p = py * width + x;
+            if (owner[p] >= 0) cur = owner[p];
+            else if (cur >= 0 && rampMaps[cur].mp[g] >= 0) owner[p] = cur;
+          }
+          cur = -1;
+          for (let py = e - 1; py >= y; py--) {
+            const p = py * width + x;
+            if (owner[p] >= 0) cur = owner[p];
+            else if (cur >= 0 && rampMaps[cur].mp[g] >= 0) owner[p] = cur;
+          }
+        }
+        y = e;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const o = owner[i];
+      idx[i] = o >= 0 ? rampMaps[o].mp[grey[i]] : baseMap[grey[i]];
+    }
+
+    const colorCands = Array.from({ length: 256 }, (_, v) => [baseMap[v]]);
+    for (let ri = 0; ri < nRamps; ri++) {
+      for (let k = 0; k < 5; k++) colorCands[rampMaps[ri].cols[k]].push(rampMaps[ri].mp[rampMaps[ri].cols[k]]);
+    }
+    for (let pass = 0; pass < 2; pass++) {
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        for (let x = 0; x < width; x++) {
+          const i = row + x, g = grey[i], cs = colorCands[g];
+          if (cs.length <= 1) continue;
+          let bestI = idx[i], bestC = Infinity;
+          for (let ci = 0; ci < cs.length; ci++) {
+            const cand = cs[ci];
+            let c = 0;
+            if (x > 0) c += costD(cand, idx[i - 1]);
+            if (x + 1 < width) c += costD(cand, idx[i + 1]);
+            if (y > 0) c += 1.8 * costD(cand, idx[i - width]);
+            if (y + 1 < height) c += 1.8 * costD(cand, idx[i + width]);
+            if (c < bestC) { bestC = c; bestI = cand; }
+          }
+          idx[i] = bestI;
+        }
+      }
+    }
+  }
+  return { samples: idx, baseMap, plteBuf };
+}
+
+function optimizeShadowRamp(ct0Form, width, height, ct0F2Sz) {
+  const grey = ct0Form.samples;
+  const det = detectGreyRamps(grey, width, height);
+  if (det.ramps.length === 0) return null;
+
+  const ks = [...new Set([1, 2, det.ramps.length].filter((k) => k <= det.ramps.length))];
+  let bestSr = null, bestF2 = Infinity, bestK = 0;
+  for (let ki = 0; ki < ks.length; ki++) {
+    const k = ks[ki];
+    const sr = buildShadowRampSamples(grey, width, height, det.ramps.slice(0, k), det.hist, det.freeSlots);
+    if (sr === null) continue;
+    let maxIdx = 0;
+    for (let i = 0; i < sr.samples.length; i++) if (sr.samples[i] > maxIdx) maxIdx = sr.samples[i];
+    const ov = 12 + (maxIdx + 1) * 3;
+    const f2z = deflateSync(applyFilterSeq(sr.samples, width, height, 1, 2), { level: 5, memLevel: 7 }).length + ov;
+    if (f2z < bestF2) { bestF2 = f2z; bestSr = sr; bestK = k; }
+  }
+  const maxAllow = bestK === 1 ? ct0F2Sz : Math.min(ct0F2Sz + 1300, Math.round(ct0F2Sz * 1.025));
+  if (bestSr === null || bestF2 > maxAllow) return null;
+
+  const rowLen = width + 1;
+  const pre = buildPrefiltered(bestSr.samples, width, height, 1);
+  const stripH = 12;
+  const { C, nS } = computeBidiStripCost(pre, height, rowLen, stripH, 5);
+  const snapCache = new Map();
+  let bestRaw = null, bestTypes = null, bestZ6 = Infinity;
+  for (const pen of [25, 55]) {
+    const stT = viterbiFilters(C, nS, pen);
+    const rawT = expandStripTypes(stT, height, stripH);
+    const sn = snapBoundariesWide(pre, height, rowLen, rawT, 12, 5, false, snapCache);
+    const z6 = deflateSync(sn.raw, { level: 6, memLevel: 8 }).length;
+    if (z6 < bestZ6) { bestZ6 = z6; bestRaw = sn.raw; bestTypes = sn.types; }
+  }
+
+  // Centered-window L6 polish on winning bidi+snap plan with fast E interior-row skip!
+  const E = computeRowCostMatrix(pre, height, rowLen, 3, false, 6, 12);
+  const pf = postFilterCenteredL6(pre, height, rowLen, bestRaw, E);
+  const zP = deflateSync(pf.raw, { level: 6, memLevel: 8 }).length;
+  const winT = zP < bestZ6 ? pf.types : bestTypes;
+  const winR = zP < bestZ6 ? pf.raw : bestRaw;
+  const zWin = zP < bestZ6 ? zP : bestZ6;
+
+  // Revert pure f0 rows (where row y and y+1 are f0) back to un-split baseMap[grey]!
+  const sRev = bestSr.samples.slice();
+  let revRows = 0;
+  for (let y = 0; y < height; y++) {
+    if (winT[y] === 0 && (y + 1 >= height || winT[y + 1] === 0)) {
+      const row = y * width;
+      let ch = false;
+      for (let x = 0; x < width; x++) {
+        const b = bestSr.baseMap[grey[row + x]];
+        if (sRev[row + x] !== b) { sRev[row + x] = b; ch = true; }
+      }
+      if (ch) revRows++;
+    }
+  }
+  let finalSamples = bestSr.samples;
+  let finalRaw = winR;
+  if (revRows > 0) {
+    const rawRev = applyFilterSeq(sRev, width, height, 1, winT);
+    if (deflateSync(rawRev, { level: 6, memLevel: 8 }).length < zWin) {
+      finalSamples = sRev;
+      finalRaw = rawRev;
+    }
+  }
+
+  let maxIdx = 0;
+  for (let i = 0; i < finalSamples.length; i++) if (finalSamples[i] > maxIdx) maxIdx = finalSamples[i];
+  const plte = bestSr.plteBuf.subarray(0, (maxIdx + 1) * 3);
+  const form = { colourType: 3, bpp: 1, samples: finalSamples, plte, trns: null, tag: 'pal-ramp' };
+  const ov = 12 + plte.length;
+  return {
+    cand: { form, raw: finalRaw, label: 'pal-ramp:bidi8pf6', size: Math.min(zWin, bestZ6) + ov, types: winT },
+    decisive: bestF2 < ct0F2Sz - 800,
+  };
+}
+
 function refinePaletteByLzLiterals(form, rawF0, width, height) {
   const K = form.plte.length / 3;
   if (K <= 3) return null;
@@ -907,13 +1326,30 @@ export function screenCandidates(forms, width, height, topK = 2) {
   formStats.sort((a, b) => a.bestSize - b.bestSize);
   const primary = formStats[0];
 
+  // Multi-Ramp Shadow-PLTE on any opaque greyscale image (ct=0 present -> catches both ct0-primary & low-shade ct3-primary grey!)
+  let shadowRampCand = null;
+  let skipCt0Heavy = false;
+  const ct0Stat = formStats.find((fs) => fs.form.colourType === 0 && fs.form.trns === null);
+  if (ct0Stat !== undefined) {
+    const preCt0 = preCache.get(ct0Stat.form);
+    const ct0F2Sz = preCt0 && preCt0[2]
+      ? screenZ(preCt0[2], 1).length
+      : screenZ(applyFilterSeq(ct0Stat.form.samples, width, height, 1, 2), 1).length;
+    const srRes = optimizeShadowRamp(ct0Stat.form, width, height, ct0F2Sz);
+    if (srRes !== null) {
+      shadowRampCand = srRes.cand;
+      skipCt0Heavy = srRes.decisive;
+      candidates.push(shadowRampCand);
+    }
+  }
+
   const deepList = [];
   if (primary.form.colourType === 3) {
     // Only spatially ordered palettes (pal-adj / pal-lum) benefit from Sub/Up/Paeth multi-filter Viterbi!
     const palAdj = formStats.find((fs) => fs.form.tag === 'pal-adj');
     if (palAdj && palAdj.f4Sz < palAdj.f0Sz * 1.15) deepList.push(palAdj);
     else if (primary.form.tag === 'pal-lum' && primary.f4Sz < primary.f0Sz * 1.15) deepList.push(primary);
-  } else {
+  } else if (!(primary.form.colourType === 0 && skipCt0Heavy)) {
     deepList.push(primary);
   }
 
@@ -1065,7 +1501,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
           addLocal(snE.types, snE.raw, 'vitEntSnap', true, true);
         }
       }
-    } else if (form.colourType === 0 && bestStrat !== constants.Z_FILTERED && !isHuge && entry.bestSize <= 65000) {
+    } else if (form.colourType === 0 && !skipCt0Heavy && bestStrat !== constants.Z_FILTERED && !isHuge && entry.bestSize <= 65000) {
       // On mixed/UI greyscale (ct=0, e.g. i008!), 16-row Bidirectional L5 Strip Viterbi (~140ms) catches localized f1/f2/f4 bands!
       const { C, nS } = computeBidiStripCost(pre, height, rowLen, 16, 5);
       const stT = viterbiFilters(C, nS, 25);
@@ -1111,7 +1547,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
         }
 
         // 6. Centered-Window L6 Rolling-32K Post-Filter seeded directly from localCands[0] on dense greyscale (bpp=1, ct=0)
-        if (di === 0 && form.colourType === 0 && bpp === 1 && bestLocal.size < f0Sz * 0.85) {
+        if (di === 0 && form.colourType === 0 && bpp === 1 && !skipCt0Heavy && bestLocal.size < f0Sz * 0.85) {
           localCands.sort((a, b) => a.size - b.size);
           const pf6 = postFilterCenteredL6(pre, height, rowLen, localCands[0].raw, E);
           addLocal(pf6.types, pf6.raw, 'pf6');
@@ -1136,6 +1572,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
     pushUnique(c);
   }
   if (primary.form.colourType === 3) {
+    pushUnique(shadowRampCand);
     pushUnique(candidates.find((c) => c.label.endsWith(':rec16')));
     pushUnique(candidates.find((c) => c.label === 'pal-count:rec16'));
     pushUnique(candidates.find((c) => c.label === 'pal-adj2:rec16'));
@@ -1145,8 +1582,9 @@ export function screenCandidates(forms, width, height, topK = 2) {
     pushUnique(candidates.find((c) => c.label.endsWith(':smartUp')));
     pushUnique(candidates.find((c) => c.label === 'pal-adj2:smartUp'));
   } else if (primary.form.colourType === 0) {
-    // Always let best ct=3 palette compete against ct=0 at final z9/z6 (critical on <=256-shade grey UI like setA/i008!)
-    pushUnique(candidates.find((c) => c.form.colourType === 3));
+    // Always let Multi-Ramp Shadow-PLTE and best ct=3 palette compete against ct=0 at final z9/z6!
+    pushUnique(shadowRampCand);
+    pushUnique(candidates.find((c) => c.form.colourType === 3 && c.form.tag !== 'pal-ramp'));
     if (primary.bestSize <= 65000) {
       pushUnique(candidates.find((c) => c.label.endsWith(':bidi16p25')));
     }
