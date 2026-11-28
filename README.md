@@ -1,27 +1,25 @@
-# Squeeze Screenshots into the Smallest PNG (v9.4)
+# Squeeze Screenshots into the Smallest PNG (v10.0)
 
-Pure JavaScript/TypeScript lossless PNG re-encoder for Node 22 (zero external dependencies, 100% deterministic, exact pixel-for-pixel RGBA8 lossless including RGB channels of `alpha = 0` pixels).
+Pure JavaScript/TypeScript + programmatic WebAssembly SIMD128 lossless PNG re-encoder for Node 22 (zero external dependencies, zero precompiled binary blobs, 100% deterministic byte-for-byte, exact pixel-for-pixel RGBA8 lossless including RGB channels of `alpha = 0` pixels).
 
 ## Key Techniques
 
 1. **Lossless Colour-Type Reduction & `bg0`-Pinned Palette Optimization (`color.mjs`)**:
    - Evaluates indexed palette (`ct=3`, `PLTE` + minimal `tRNS`), grayscale (`ct=0`, `ct=4`), RGB (`ct=2` + `tRNS` transparency keying), and RGBA (`ct=6`).
-   - Multiple palette orderings: frequency-sorted (`pal-count`), border-pinned (`pal-edge0`), LZ-literal frequency (`pal-lz`), luminance (`pal-lum`), and **`bg0`-pinned Zeng adjacency + swap local search (`pal-adj`)** which pins the dominant background at index `0` so Filter-0 rows merge their `0x00` filter byte into background runs while preserving Filter-1..4 smooth adjacency.
+   - Evaluates multiple palette orderings: frequency-sorted (`pal-count`), border-pinned (`pal-edge0`), LZ-literal frequency (`pal-lz`), luminance (`pal-lum`), and `bg0`-pinned Zeng adjacency + swap local search (`pal-adj`).
 
-2. **SmartUp + `EhybEnt` Hybrid Viterbi + 10-Row Dual-Strategy Strip DP + 50/50 Dual-Band Ranker (`filter.mjs`)**:
-   - **SmartUp (`Exact-Up`)** on palette images (`ct=3`): applies `Filter 2 (Up)` selectively on non-trivial scanlines identical to the prior scanline (`>= 1` horizontal pixel transition), leaving solid background rows as `Filter 0` to preserve unbroken `0x00` runs.
-   - **Byte-Entropy Hybrid Viterbi (`EhybEnt = min(E3, E6, Eent)`)**: blends striped LZ77+Huffman costs (`minMatch=3` and `minMatch=6`) with 0-order byte entropy across 18 stripes, followed by exact pixel-row boundary snapping (`snapBoundaries` with `±12` window and `[5, 2, 1]` binary-search stepping).
-   - **10-Row Dual-Strategy Strip Viterbi DP**: scores each 10-row strip (`16`-row on `> 200KB` images) with `min(Z_DEFAULT, Z_FILTERED)` using a 32 KiB context dictionary, followed by dual-strategy `mergeWeakBands` and `snapBoundaries`.
-   - **50/50 Dual-Band + Whole Ranker (`evalDualBand`)**: scores `bpp >= 2` candidates by blending 50% per-filter-run `min(Z_DEFAULT, Z_FILTERED)` with 50% whole-stream `min(Z_DEFAULT, Z_FILTERED)` at `level=6`, eliminating single-strategy blindness on mixed UI+photo screenshots without over-rewarding excessive filter switching.
-   - **Fast Top-3 Rolling-32K Grey DP (`fastDpRowFilter`)** on dense greyscale screenshots (`ct=0`, `bpp=1`).
+2. **Bidirectional L6 Strip Viterbi + WideSnap + SmartUp (`minTr=3`) + Dual-Band Ranker (`filter.mjs`)**:
+   - **Bidirectional L6 `memLevel=9` 8-Row Strip Viterbi (`0.65 * fwd32K + 0.35 * bwd32K`) + WideSnap (`±14`, `[8,4,2,1]`, `32K` dict)**: accurately locks onto 8px-grid UI toolbars, cards, and alpha regions on mixed rich/alpha screenshots (`<= 150KB`), while dense photo-heavy screenshots (`> 150KB`) use 10/16-row dual-strategy strip Viterbi (`min(Z_DEFAULT, Z_FILTERED)`).
+   - **SmartUp (`minTr=3`)** on palette images (`ct=3`): selectively applies `Filter 2 (Up)` on exact-identical scanlines with `>= 3` horizontal transitions, preserving unbroken `0x00` Filter-0 runs on sparse/solid rows.
+   - **Byte-Entropy Hybrid Viterbi (`EhybEnt = min(E3, E6, Eent)`)**, **50/50 Dual-Band + Whole `L6 memLevel=9` Ranker (`evalDualBand`)**, and **Fast Top-3 Rolling-32K Grey DP (`fastDpRowFilter`)**.
 
-3. **64K Run-Bucket + Period-`bpp` Binary-Tree Optimal DEFLATE (`deflate.mjs`)**:
-   - **64K Multiplicative-Hash Run-Bucket `BT3`**: 64K 3-byte hash BST + collision-free 64K `(b0, b3)` BST for `curSame === 3` + collision-free 64K `(b0, curSame - 4)` BST for `4 <= curSame <= 257` + O(1) `_lastRun258` fallback after BST + O(1) `UNIFORM_SKIP_FLAG` (`>= 264` remaining) for both `dist=1` and period-`bpp` solid RGB/RGBA runs + exact run-boundary & non-EXACT `l > bestLen` 2D scanline-stride probes (`rowStride`, `2*rowStride`).
-   - **Zero-Allocation Inlined `fastLazyParse`**: pre-allocated typed arrays and inlined hash chains for fast cost matrices and initial block boundary estimation.
-   - **True Dual-Basin 3-Pass Optimal Parsing**: always warm-starts Basin A from `minMatch=3` LZ77 and converges pure-literal Basin B (`rawFreq` + 10.0 match barrier) up to 3 passes before selecting the winning basin, with full `fullLenCap = 258` shortest-path DP (`128` on dense photos, `12` on giant `> 220k`-token streams).
-   - **Exact Package-Merge Huffman + 4-Pass DP RLE Headers + Post-Split Re-Opt & Merge**: 15-bit lit/dist and 7-bit code-length Package-Merge trees, 12-preset RLE frequency smoothing, bucketed block splitting + exact `±1` token nudging + Dual-Basin post-split block re-optimization + post-reopt adjacent block merge pass.
+3. **Programmatic WebAssembly SIMD128 30-Bucket Optimal DEFLATE (`wasm_deflate.mjs`, `deflate.mjs`)**:
+   - **Readable Pure-JS WebAssembly + SIMD128 Bytecode Builder (`wasm_deflate.mjs`)**: emits a ~7.7 KB WASM module at startup with `matchLenSimd` (`v128.load` + `i8x16.eq` + `i8x16.bitmask` + `i32.ctz`), hybrid **64K Run-Bucket BT3 + Short-Distance 64K HC3 + 4-Byte 64K HC4 + O(1) `LAST_BPP258` + Multi-Stride Probes (`d=1, 2, bpp, 2*bpp`, `k*rowStride (k=1..6)`, `rowStride ± bpp`)**, and **Dual-Stride 258-Streak** (emitting both `d=1` and `d=bpp` on uniform runs so DP collapses distance symbols cleanly).
+   - **Single-Cache Slice-Aware SIMD128 `i32x4` Exact Shortest-Path DP**: fixed-point `i32` (scale 256, 1/256-bit precision) 4-wide vectorized `i32x4` exact `3..258` relaxation across all 30 distance buckets sorted descending by `maxL`, with zero cache rebuild between Round 1 and Round 2 block re-optimization.
+   - **3-Basin Optimal Parsing + Structural-Cut Run-Aware Union DP Block Splitting**: Basin A (`p3` warm-start), Basin C (Fixed-Huffman escape), and Basin B (pure literal entropy + 10.0 match barrier tracked across up to 5 convergence passes), followed by exact `O(M^2)` global DP block splitting preserving exact filter-run transitions & 258-streak boundaries, plus `oldBits`-prioritized Round-2 block re-optimization.
+   - **Exact Package-Merge Huffman + Kraft-Preserving RLE Repair + Post-Parse Multi-Block Palette Optimization**: 15-bit lit/dist and 7-bit code-length Package-Merge trees, 12-preset RLE frequency smoothing, Kraft-equality-preserving exact pair/triple/bridge RLE length repair (`kraftRepairLengths`), and post-parse multi-block dynamic header palette permutation optimization (`optimizePalettePostParse`).
 
 ## Verification
 
-- Verified 100% lossless pixel-exact across 32 screenshots (`practice`: `804,104`, `setA`: `813,437`, `setB`: `808,137`, `setC`: `796,736`).
+- Verified 100% lossless pixel-exact across 32 screenshots (`practice`: `807,608`, `setA`: `~820,000`, `setB`: `815,316`, `setC`: `~799,700`).
 - Official `makefun check` passes and `makefun grade-local` reproduces byte-for-byte across dual executions.

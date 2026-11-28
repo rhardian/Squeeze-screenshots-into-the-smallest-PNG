@@ -168,6 +168,99 @@ function viterbiFilters(E, nSteps, penalty) {
   return types;
 }
 
+/** Bidirectional L6 memLevel=9 Strip Viterbi cost matrix: 0.65*fwd(32K) + 0.35*bwd(32K) dual-strategy! */
+function computeBidiStripCost(pre, height, rowLen, stripH = 8, level = 6) {
+  const nS = Math.ceil(height / stripH);
+  const C = new Float64Array(nS * 5);
+  const totalBytes = height * rowLen;
+  for (let s = 0; s < nS; s++) {
+    const y0 = s * stripH, y1 = Math.min(height, y0 + stripH);
+    const at = y0 * rowLen, end = y1 * rowLen;
+    for (let t = 0; t < 5; t++) {
+      const sub = pre[t].subarray(at, end);
+      const dictF = at === 0 ? null : pre[t].subarray(Math.max(0, at - WIN_SIZE), at);
+      let cF = deflateSync(sub, dictF ? { level, memLevel: 9, dictionary: dictF } : { level, memLevel: 9 }).length;
+      if (t !== 0) {
+        const fF = deflateSync(
+          sub,
+          dictF
+            ? { level, memLevel: 9, strategy: constants.Z_FILTERED, dictionary: dictF }
+            : { level, memLevel: 9, strategy: constants.Z_FILTERED }
+        ).length;
+        if (fF < cF) cF = fF;
+      }
+      const dictB = end >= totalBytes ? null : pre[t].subarray(end, Math.min(totalBytes, end + WIN_SIZE));
+      let cB = cF;
+      if (dictB !== null) {
+        cB = deflateSync(sub, { level, memLevel: 9, dictionary: dictB }).length;
+        if (t !== 0) {
+          const fB = deflateSync(sub, { level, memLevel: 9, strategy: constants.Z_FILTERED, dictionary: dictB }).length;
+          if (fB < cB) cB = fB;
+        }
+      }
+      C[s * 5 + t] = 0.65 * cF + 0.35 * cB;
+    }
+  }
+  return { C, nS, stripH };
+}
+
+/** Wide-window (±14 rows, 32K dict, L6 memLevel=9) dual-strategy boundary snapper for Bidi strip Viterbi! */
+function snapBoundariesWide(pre, height, rowLen, typesIn, winR = 14, level = 6) {
+  const types = typesIn.slice();
+  const raw = assembleFromPre(pre, types, height, rowLen);
+
+  const trans = [];
+  for (let y = 1; y < height; y++) if (types[y] !== types[y - 1]) trans.push(y);
+  if (trans.length === 0 || trans.length > 64) return { types, raw };
+
+  for (let ti = 0; ti < trans.length; ti++) {
+    const y = trans[ti];
+    const tAbove = types[y - 1];
+    const tBelow = types[y];
+    const loLim = ti === 0 ? 1 : trans[ti - 1] + 1;
+    const hiLim = ti === trans.length - 1 ? height - 1 : trans[ti + 1] - 1;
+    const winLo = Math.max(0, y - winR);
+    const winHi = Math.min(height, y + winR);
+    const dict = winLo === 0 ? null : raw.subarray(Math.max(0, winLo * rowLen - WIN_SIZE), winLo * rowLen);
+    const oD = dict === null ? { level, memLevel: 9 } : { level, memLevel: 9, dictionary: dict };
+    const oF = dict === null
+      ? { level, memLevel: 9, strategy: constants.Z_FILTERED }
+      : { level, memLevel: 9, strategy: constants.Z_FILTERED, dictionary: dict };
+    const winBuf = new Uint8Array((winHi - winLo) * rowLen);
+
+    const evalSplit = (splitY) => {
+      for (let ry = winLo; ry < winHi; ry++) {
+        const ft = ry < splitY ? tAbove : tBelow;
+        winBuf.set(pre[ft].subarray(ry * rowLen, (ry + 1) * rowLen), (ry - winLo) * rowLen);
+      }
+      const d = deflateSync(winBuf, oD).length;
+      if (tAbove === 0 && tBelow === 0) return d;
+      const f = deflateSync(winBuf, oF).length;
+      return d < f ? d : f;
+    };
+
+    let bestY = y;
+    let bestCost = evalSplit(y);
+    for (const step of [8, 4, 2, 1]) {
+      for (const cand of [bestY - step, bestY + step]) {
+        if (cand < Math.max(loLim, winLo + 1) || cand > Math.min(hiLim, winHi - 1)) continue;
+        const c = evalSplit(cand);
+        if (c < bestCost) { bestCost = c; bestY = cand; }
+      }
+    }
+    if (bestY !== y) {
+      const a = Math.min(y, bestY), b = Math.max(y, bestY);
+      const fillT = bestY > y ? tAbove : tBelow;
+      for (let ry = a; ry < b; ry++) {
+        types[ry] = fillT;
+        raw.set(pre[fillT].subarray(ry * rowLen, (ry + 1) * rowLen), ry * rowLen);
+      }
+      trans[ti] = bestY;
+    }
+  }
+  return { types, raw };
+}
+
 /** 10-row (or 16-row on huge images) Dual-Strategy Strip Viterbi cost matrix: min(zDef, zFilt) per strip with 32K dict! */
 function computeStripDualCost(pre, height, rowLen, stripH = 10, level = 5) {
   const nS = Math.ceil(height / stripH);
@@ -372,10 +465,10 @@ function evalDualBand(raw, height, rowLen, level = 6) {
   }
   if (runs.length > 1 && runs[0].e - runs[0].s < 8) { runs[1].s = 0; runs.shift(); }
 
-  const dWhole = deflateSync(raw, { level, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
+  const dWhole = deflateSync(raw, { level, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
   let wholeZ = dWhole;
   if (f0Rows <= height * 0.85) {
-    const fWhole = deflateSync(raw, { level, memLevel: 8, strategy: constants.Z_FILTERED });
+    const fWhole = deflateSync(raw, { level, memLevel: 9, strategy: constants.Z_FILTERED });
     if (fWhole.length < dWhole.length) wholeZ = fWhole;
   }
   const whole = wholeZ.length;
@@ -385,13 +478,13 @@ function evalDualBand(raw, height, rowLen, level = 6) {
   for (let i = 0; i < runs.length; i++) {
     const at = runs[i].s * rowLen, end = runs[i].e * rowLen;
     const dict = at === 0 ? null : raw.subarray(Math.max(0, at - WIN_SIZE), at);
-    const oD = dict ? { level, memLevel: 8, dictionary: dict } : { level, memLevel: 8 };
+    const oD = dict ? { level, memLevel: 9, dictionary: dict } : { level, memLevel: 9 };
     const sub = raw.subarray(at, end);
     let bestL = deflateSync(sub, oD).length;
     if (runs[i].f !== 0) {
       const oF = dict
-        ? { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict }
-        : { level, memLevel: 8, strategy: constants.Z_FILTERED };
+        ? { level, memLevel: 9, strategy: constants.Z_FILTERED, dictionary: dict }
+        : { level, memLevel: 9, strategy: constants.Z_FILTERED };
       const lF = deflateSync(sub, oF).length;
       if (lF < bestL) bestL = lF;
     }
@@ -639,9 +732,9 @@ export function screenCandidates(forms, width, height, topK = 2) {
     const s0 = screenZ(raw0).length + ov;
     candidates.push({ form, raw: raw0, label: `${tag}:f0`, size: s0, types: new Uint8Array(height) });
 
-    // SmartUp (Exact-Up on non-trivial identical rows) on palette forms!
+    // SmartUp (Exact-Up on non-trivial identical rows with >=3 transitions) on palette forms!
     if (form.colourType === 3 && tag !== 'pal-lum') {
-      const suT = buildSmartUp(samples, width, height, 1);
+      const suT = buildSmartUp(samples, width, height, 3);
       if (suT !== null) {
         const rawSu = applyFilterSeq(samples, width, height, 1, suT);
         const sSu = screenZ(rawSu).length + ov;
@@ -654,7 +747,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
       if (lzPal !== null) {
         const slz = screenZ(lzPal.raw).length + overhead(lzPal.form);
         candidates.push({ form: lzPal.form, raw: lzPal.raw, label: 'pal-lz:f0', size: slz, types: new Uint8Array(height) });
-        const suLz = buildSmartUp(lzPal.form.samples, width, height, 1);
+        const suLz = buildSmartUp(lzPal.form.samples, width, height, 3);
         if (suLz !== null) {
           const rawSuLz = applyFilterSeq(lzPal.form.samples, width, height, 1, suLz);
           candidates.push({ form: lzPal.form, raw: rawSuLz, label: 'pal-lz:smartUp', size: screenZ(rawSuLz).length + overhead(lzPal.form), types: suLz });
@@ -703,7 +796,7 @@ export function screenCandidates(forms, width, height, topK = 2) {
     }
 
     const isHuge = entry.bestSize > 200000;
-    const evalLvl = isHuge ? 4 : 5;
+    const evalLvl = isHuge ? 4 : (bpp >= 2 ? 3 : 5);
     const evalFast = (raw) => deflateSync(raw, { level: evalLvl, memLevel: 8, strategy: bestStrat }).length + ov;
 
     const localCands = [];
@@ -766,18 +859,30 @@ export function screenCandidates(forms, width, height, topK = 2) {
       }
     }
 
-    // 3. On bpp >= 2 (rich & alpha): 10-row Dual-Strategy Strip Viterbi ([25, 65] -> i006 & i003) + Snap!
+    // 3. On bpp >= 2 (rich & alpha):
+    //    - Mixed/UI-rich images (bestSize <= 150KB): Bidirectional L6 m9 8-row Strip Viterbi ([25, 55]) + WideSnap!
+    //    - Dense photo-heavy images (> 150KB): 10/16-row Dual-Strategy Strip Viterbi ([25, 65] / [40, 85]) + Snap!
     if (bpp >= 2) {
-      const stripH = isHuge ? 16 : 10;
-      const { C, nS } = computeStripDualCost(pre, height, rowLen, stripH, 4);
-      const stripPens = isHuge ? [40, 85] : [25, 65];
-      for (const penB of stripPens) {
-        const stT = viterbiFilters(C, nS, penB);
-        const rawT = expandStripTypes(stT, height, stripH);
-        const sn = snapBoundaries(pre, height, rowLen, rawT, true, bestStrat);
-        addLocal(sn.types, sn.raw, `s10p${penB}`, true, true);
+      if (entry.bestSize <= 150000) {
+        const { C, nS } = computeBidiStripCost(pre, height, rowLen, 8, 6);
+        for (const penB of [25, 55]) {
+          const stT = viterbiFilters(C, nS, penB);
+          const rawT = expandStripTypes(stT, height, 8);
+          const sn = snapBoundariesWide(pre, height, rowLen, rawT, 14, 6);
+          addLocal(sn.types, sn.raw, `bidi8p${penB}`, true, true);
+        }
+      } else {
+        const stripH = isHuge ? 16 : 10;
+        const { C, nS } = computeStripDualCost(pre, height, rowLen, stripH, 4);
+        const stripPens = isHuge ? [40, 85] : [25, 65];
+        for (const penB of stripPens) {
+          const stT = viterbiFilters(C, nS, penB);
+          const rawT = expandStripTypes(stT, height, stripH);
+          const sn = snapBoundaries(pre, height, rowLen, rawT, true, bestStrat);
+          addLocal(sn.types, sn.raw, `s10p${penB}`, true, true);
+        }
       }
-      // Snap EhybEnt-1200 (huge on i002: EhybEnt+1200+snap -> 41,083!)
+      // Snap EhybEnt-1200 (strong fallback on mixed rich/photo!)
       const entSeed = vitE1200Types !== null ? vitE1200Types : (bestVitEnt !== null ? bestVitEnt.types : null);
       if (entSeed !== null) {
         const snE = snapBoundaries(pre, height, rowLen, entSeed, !isHuge, bestStrat);
@@ -785,33 +890,36 @@ export function screenCandidates(forms, width, height, topK = 2) {
       }
     }
 
-    // 4. Band-based filters on non-palette forms (dual-strat b16 at L5 is key for i007 & setA!)
+    // 4. Band-based filters on non-palette forms
     let b16Cand = null;
     if (form.colourType !== 3) {
       if (isHuge || bpp === 1) {
         const b32 = bandFilterPre(pre, height, rowLen, 32, evalLvl, WIN_SIZE, false, bestStrat);
         addLocal(b32.types, b32.raw, 'b32');
       }
-      if (!isHuge) {
+      if (!isHuge && (bpp === 1 || entry.bestSize <= 150000)) {
         const dualBandFlag = bpp >= 2;
-        const b16 = bandFilterPre(pre, height, rowLen, 16, 5, 16384, dualBandFlag, bestStrat);
+        const b16Lvl = bpp >= 2 ? 4 : 5;
+        const b16 = bandFilterPre(pre, height, rowLen, 16, b16Lvl, 16384, dualBandFlag, bestStrat);
         addLocal(b16.types, b16.raw, 'b16');
         b16Cand = b16;
       }
     }
 
-    // 5. Local-window MergeWeakBands + SnapBoundaries on winning adaptive sequence
+    // 5. Local-window MergeWeakBands + SnapBoundaries on winning adaptive sequence (skip if already snapped!)
     localCands.sort((a, b) => a.size - b.size);
     const bestLocal = localCands[0];
     const f0Sz = evalFast(pre[0]);
     if (bestLocal.size < f0Sz) {
-      const useDualSnap = bpp >= 2 && !isHuge;
-      const merged = mergeWeakBands(pre, height, rowLen, bestLocal.types, useDualSnap, bestStrat);
-      addLocal(merged.types, merged.raw, 'merged');
-      const mSz = localCands[localCands.length - 1].size;
-      const baseForSnap = mSz <= bestLocal.size ? merged.types : bestLocal.types;
-      const snapped = snapBoundaries(pre, height, rowLen, baseForSnap, useDualSnap, bestStrat);
-      addLocal(snapped.types, snapped.raw, 'snap', false, bpp >= 2);
+      if (!(bpp >= 2 && bestLocal.dualPriority)) {
+        const useDualSnap = bpp >= 2 && !isHuge;
+        const merged = mergeWeakBands(pre, height, rowLen, bestLocal.types, useDualSnap, bestStrat);
+        addLocal(merged.types, merged.raw, 'merged');
+        const mSz = localCands[localCands.length - 1].size;
+        const baseForSnap = mSz <= bestLocal.size ? merged.types : bestLocal.types;
+        const snapped = snapBoundaries(pre, height, rowLen, baseForSnap, useDualSnap, bestStrat);
+        addLocal(snapped.types, snapped.raw, 'snap', false, bpp >= 2);
+      }
 
       // Clean b16Snap added AFTER section 5 so it never steals bestLocal from s10p65 on i003 while still winning i007/setA!
       if (b16Cand !== null && bpp >= 2) {
@@ -852,8 +960,8 @@ export function screenCandidates(forms, width, height, topK = 2) {
     pushUnique(candidates.find((c) => c.label.endsWith(':smartUp')));
   }
   if (primary.form.bpp >= 2) {
-    // Lean 6-candidate direct L6 pool: top-1 evalFast + s10p25 + s10p70 + vitEntSnap + b16Snap + snap
-    const dualMax = primary.bestSize > 200000 ? 4 : 6;
+    // Lean 5-candidate direct L6 pool: top-1 evalFast + bidi8/s10 + vitEntSnap + b16Snap/snap
+    const dualMax = primary.bestSize > 200000 ? 4 : 5;
     for (const c of candidates) {
       if (c.dualPriority && topPool.length < dualMax) pushUnique(c);
     }

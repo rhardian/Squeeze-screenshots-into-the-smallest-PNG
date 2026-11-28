@@ -26,54 +26,69 @@ export function squeezePng(rgba, width, height) {
     (f.trns === null ? 0 : 12 + f.trns.length);
 
   let winner = top[0];
+  let winnerForm = winner.form;
   let bestZlib = winner.zlib;
-  let bestTotal = bestZlib !== null ? bestZlib.length + chunkOverhead(winner.form) : Infinity;
+  let bestTotal = bestZlib !== null ? bestZlib.length + chunkOverhead(winnerForm) : Infinity;
 
-  const rawLen = winner.raw.length;
-  const bpp = winner.form.bpp;
-  const rowStride = width * bpp + 1;
+  const isExactPalF0OrUp = (cand) => {
+    if (cand.form.colourType !== 3) return null;
+    const rowLen = width + 1;
+    let hasF2 = false;
+    for (let y = 0; y < height; y++) {
+      const ft = cand.raw[y * rowLen];
+      if (ft === 0) continue;
+      if (ft === 2) {
+        // Verify every filtered byte on this f2 row is 0x00 (exact identical row -> permutation-invariant!)
+        const base = y * rowLen + 1;
+        for (let x = 0; x < width; x++) if (cand.raw[base + x] !== 0) return null;
+        hasF2 = true;
+      } else {
+        return null;
+      }
+    }
+    return { form: cand.form, hasF2, outPlte: null };
+  };
 
-  // Deterministic work budget powered by 64K Run-Bucket BT3 (~26-28s local -> ~39-42s on 60s 1-CPU server!)
-  const isFlatPal = winner.form.colourType === 3;
-  const iterations = isFlatPal ? 12 : 9;
-  const maxDepth = isFlatPal ? 192 : 128;
-  const fullLenCap = 258;
-  const maxBlocks = 40;
+  const runOpt = (cand) => {
+    const bpp = cand.form.bpp;
+    const rowStride = width * bpp + 1;
+    const isFlatPal = cand.form.colourType === 3;
+    const palOpt = isExactPalF0OrUp(cand);
+    const z = optimalDeflateZlib(cand.raw, {
+      iterations: isFlatPal ? 16 : 14,
+      maxBlocks: 40,
+      maxDepth: isFlatPal ? 384 : 320,
+      rowStride,
+      fullLenCap: 258,
+      bpp,
+      refineSplits: true,
+      reoptSplitBlocks: true,
+      paletteOpt: palOpt,
+    });
+    const outForm = palOpt !== null && palOpt.outPlte !== null
+      ? { ...cand.form, plte: palOpt.outPlte }
+      : cand.form;
+    return { z, form: outForm };
+  };
 
-  const optZlib = optimalDeflateZlib(winner.raw, {
-    iterations,
-    maxBlocks,
-    maxDepth,
-    rowStride,
-    fullLenCap,
-    bpp,
-    refineSplits: true,
-    reoptSplitBlocks: true,
-  });
-  const optTotal = optZlib.length + chunkOverhead(winner.form);
-  if (optTotal < bestTotal && verifyZlib(optZlib, rawLen)) {
-    bestZlib = optZlib;
+  const r0 = runOpt(winner);
+  const optTotal = r0.z.length + chunkOverhead(r0.form);
+  if (optTotal < bestTotal && verifyZlib(r0.z, winner.raw.length)) {
+    bestZlib = r0.z;
+    winnerForm = r0.form;
     bestTotal = optTotal;
   }
 
   // On flat palette images where SmartUp didn't already win zlib-9, verify SmartUp within 1.2% under optimal DEFLATE!
-  if (isFlatPal && top.length >= 2 && !winner.label.endsWith(':smartUp')) {
+  if (winner.form.colourType === 3 && top.length >= 2 && !winner.label.endsWith(':smartUp')) {
     const alt = top.slice(1).find((c) => c.size <= top[0].size * 1.012 && c.label.endsWith(':smartUp')) || null;
     if (alt !== null) {
-      const z2 = optimalDeflateZlib(alt.raw, {
-        iterations: 12,
-        maxBlocks: 40,
-        maxDepth: 192,
-        rowStride: width * alt.form.bpp + 1,
-        fullLenCap: 258,
-        bpp: alt.form.bpp,
-        refineSplits: true,
-        reoptSplitBlocks: true,
-      });
-      const tot2 = z2.length + chunkOverhead(alt.form);
-      if (tot2 < bestTotal && verifyZlib(z2, alt.raw.length)) {
+      const r2 = runOpt(alt);
+      const tot2 = r2.z.length + chunkOverhead(r2.form);
+      if (tot2 < bestTotal && verifyZlib(r2.z, alt.raw.length)) {
         winner = alt;
-        bestZlib = z2;
+        winnerForm = r2.form;
+        bestZlib = r2.z;
         bestTotal = tot2;
       }
     }
@@ -83,7 +98,7 @@ export function squeezePng(rgba, width, height) {
     bestZlib = deflateSync(winner.raw, { level: 9, memLevel: 9 });
   }
 
-  return pngOfForm(width, height, winner.form, bestZlib);
+  return pngOfForm(width, height, winnerForm, bestZlib);
 }
 
 if (process.argv[1] && process.argv[1].endsWith('main.ts')) {
